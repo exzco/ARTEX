@@ -22,6 +22,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
@@ -3906,6 +3907,106 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 	}
 }
 
+func joinHeadBody(head, body string, truncated bool) string {
+	head = strings.TrimRight(head, "\r\n")
+	body = strings.TrimRight(body, "\r\n")
+	if truncated && !strings.Contains(body, "[二进制正文") {
+		body += "\n... [已截断，完整报文请到漏洞详情下载]"
+	}
+	if head == "" {
+		return body
+	}
+	if body == "" {
+		return head
+	}
+	return head + "\n\n" + body
+}
+
+func formatTrafficSide(store *evidence.Store, snap db.TrafficEvidenceSnapshot, side string) string {
+	head := snap.ReqHead
+	if side == "response" {
+		head = snap.RespHead
+	}
+	if store == nil {
+		return strings.TrimRight(head, "\r\n")
+	}
+	preview, err := readEvidencePreview(store, snap, side, 0, 8192)
+	if err != nil {
+		return strings.TrimRight(head, "\r\n")
+	}
+	return joinHeadBody(head, preview.Content, preview.Truncated && !preview.Binary)
+}
+
+func (s *Server) buildRichReportFindings(ctx context.Context, taskID string) []report.RichFinding {
+	if s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	fs, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: taskID}, nil)
+	if err != nil || len(fs) == 0 {
+		return nil
+	}
+	store := s.evidenceStore()
+	if err := store.StageFindingsExport(ctx, fs, "", false); err != nil {
+		log.Printf("[report] stage evidence task=%s: %v", taskID, err)
+	}
+	assets := s.resolveFindingAssets(fs)
+	out := make([]report.RichFinding, 0, len(fs))
+	for _, f := range fs {
+		seenAddr := map[string]bool{}
+		var addrs []string
+		addAddr := func(v string) {
+			v = strings.TrimSpace(v)
+			if v == "" || seenAddr[v] {
+				return
+			}
+			seenAddr[v] = true
+			addrs = append(addrs, v)
+		}
+		for _, ad := range findingAssetDTOs(f.AssetIDs, assets) {
+			addAddr(ad.Label)
+		}
+		var trafficList []report.TrafficEvidence
+		for _, b := range f.TrafficBindings {
+			addAddr(b.Snapshot.URL)
+			trafficList = append(trafficList, report.TrafficEvidence{
+				Role:     b.Role,
+				Method:   b.Snapshot.Method,
+				URL:      b.Snapshot.URL,
+				Status:   b.Snapshot.Status,
+				Note:     b.Note,
+				Request:  formatTrafficSide(store, b.Snapshot, "request"),
+				Response: formatTrafficSide(store, b.Snapshot, "response"),
+			})
+		}
+		if len(trafficList) == 0 {
+			for _, m := range s.autoMatchTrafficForFinding(ctx, f, assets) {
+				addAddr(m.URL)
+				trafficList = append(trafficList, report.TrafficEvidence{
+					Role:     "auto",
+					Method:   m.Method,
+					URL:      m.URL,
+					Status:   m.Status,
+					Note:     m.MatchReason,
+					Request:  joinHeadBody(m.ReqHead, m.ReqBody, m.ReqTrunc),
+					Response: joinHeadBody(m.RespHead, m.RespBody, m.RespTrunc),
+				})
+			}
+		}
+		out = append(out, report.RichFinding{
+			VulnClass: f.VulnClass,
+			Name:      f.Name,
+			Severity:  f.Severity,
+			Status:    f.Status,
+			Summary:   f.Summary,
+			Assets:    addrs,
+			PoC:       f.Evidence,
+			Report:    f.Report,
+			Traffic:   trafficList,
+		})
+	}
+	return out
+}
+
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
@@ -3920,9 +4021,10 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			counts[ty] = len(ns)
 		}
 	}
+	rich := s.buildRichReportFindings(r.Context(), t.ID)
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		AssetCounts: counts, Findings: findings, RichFindings: rich,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)

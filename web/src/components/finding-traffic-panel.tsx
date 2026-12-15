@@ -5,7 +5,7 @@ import * as React from "react";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
+import { CapturedTrafficViewer, TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +49,7 @@ export function FindingTrafficPanel({
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
+  const [autoPreview, setAutoPreview] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
@@ -125,12 +126,70 @@ export function FindingTrafficPanel({
           {!data ? (
             <Skeleton className="h-28 w-full" />
           ) : data.bindings.length === 0 ? (
-            <Empty>
-              <EmptyHeader>
-                <EmptyTitle>暂无关联流量</EmptyTitle>
-                <EmptyDescription>可绑定正常对照、漏洞证明和补充验证请求。</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <div className="flex flex-col gap-3">
+              {(data.auto_matched?.length ?? 0) > 0 ? (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>尚未手动绑定证据，已按任务与资产自动匹配到 {data.auto_matched?.length} 条抓包记录：</span>
+                  </div>
+                  {data.auto_matched?.map((m) => (
+                    <div key={m.traffic_id} className="flex min-w-0 flex-col gap-2 rounded-md bg-muted/35 p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="outline">自动匹配</Badge>
+                        <Badge variant="secondary">
+                          {m.method} · {m.status}
+                        </Badge>
+                        {m.match_reason ? (
+                          <span className="text-xs text-muted-foreground">{m.match_reason}</span>
+                        ) : null}
+                      </div>
+                      <Button
+                        variant="link"
+                        className="h-auto justify-start p-0 text-left whitespace-normal"
+                        onClick={() => setAutoPreview(m.traffic_id)}
+                      >
+                        <span className="break-all font-mono text-xs">{m.url}</span>
+                      </Button>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button variant="outline" size="sm" onClick={() => setAutoPreview(m.traffic_id)}>
+                          查看请求/响应
+                        </Button>
+                        {!readOnly ? (
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() =>
+                              void mutate(() =>
+                                api.bindFindingTraffic(
+                                  findingId,
+                                  [
+                                    {
+                                      traffic_id: m.traffic_id,
+                                      role: "proof",
+                                      note: m.match_reason || "自动匹配关联抓包",
+                                    },
+                                  ],
+                                  contextTask,
+                                ),
+                              )
+                            }
+                          >
+                            固定为漏洞证明
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>暂无关联流量</EmptyTitle>
+                    <EmptyDescription>可绑定正常对照、漏洞证明和补充验证请求。</EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              )}
+            </div>
           ) : (
             data.bindings.map((b, index) => (
               <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
@@ -228,6 +287,7 @@ export function FindingTrafficPanel({
         contextTask={contextTask}
         onClose={() => setPreview(null)}
       />
+      <CapturedTrafficViewer id={autoPreview} onClose={() => setAutoPreview(null)} />
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {

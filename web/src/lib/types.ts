@@ -1584,11 +1584,32 @@ export interface FindingTrafficBinding {
   created_at: string;
   snapshot: TrafficEvidenceSnapshot;
 }
+export interface AutoMatchedTraffic {
+  traffic_id: string;
+  captured_at: number;
+  method: string;
+  url: string;
+  status: number;
+  content_type: string;
+  req_head: string;
+  req_body: string;
+  req_truncated: boolean;
+  req_binary: boolean;
+  req_len: number;
+  resp_head: string;
+  resp_body: string;
+  resp_truncated: boolean;
+  resp_binary: boolean;
+  resp_len: number;
+  score: number;
+  match_reason?: string;
+}
 export interface FindingTraffic {
   finding_id: string;
   version: number;
   report_version: number;
   bindings: FindingTrafficBinding[];
+  auto_matched?: AutoMatchedTraffic[];
 }
 export interface EvidenceBodyPreview {
   content: string;

@@ -650,6 +650,22 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	return f, nil
 }
 
+// FindingSourceIntentID returns the intent node ID that yielded finding nodeID
+// (via exploration_edges rel='yields'), or 0 if unavailable.
+func (d *DB) FindingSourceIntentID(nodeID *int64) int64 {
+	if d == nil || nodeID == nil || *nodeID <= 0 {
+		return 0
+	}
+	var src int64
+	if err := d.QueryRow(`SELECT e.src_id FROM exploration_edges e
+		JOIN exploration_nodes n ON n.id = e.src_id
+		WHERE e.dst_id = $1 AND e.rel = 'yields' AND n.kind = 'intent'
+		LIMIT 1`, *nodeID).Scan(&src); err != nil {
+		return 0
+	}
+	return src
+}
+
 // DeleteFinding removes a finding entirely: the standalone findings row and its
 // originating exploration node (kind='finding'), so it disappears from the findings
 // list, the per-task 发现 Tab, and the exploration graph alike. Deleting the node

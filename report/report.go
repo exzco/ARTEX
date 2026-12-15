@@ -1,10 +1,11 @@
 // Package report renders a deliverable Markdown report from the exploration
-// graph: confirmed findings (with severity/evidence) (docs §15 P5).
+// graph and persisted finding/traffic evidence records (docs §15 P5).
 package report
 
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -12,13 +13,39 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
+// TrafficEvidence holds one captured HTTP request/response pair bound to a finding.
+type TrafficEvidence struct {
+	Role     string
+	Method   string
+	URL      string
+	Status   int
+	Note     string
+	Request  string
+	Response string
+}
+
+// RichFinding carries structured vulnerability metadata and bound HTTP evidence
+// for rendering the five report sections (name, assets, PoC, request, response).
+type RichFinding struct {
+	VulnClass string
+	Name      string
+	Severity  string
+	Status    string
+	Summary   string
+	Assets    []string
+	PoC       string
+	Report    string
+	Traffic   []TrafficEvidence
+}
+
 // Input bundles what the report needs.
 type Input struct {
-	Title       string
-	Goal        string
-	GeneratedAt time.Time
-	AssetCounts map[string]int
-	Findings    []*db.Node
+	Title        string
+	Goal         string
+	GeneratedAt  time.Time
+	AssetCounts  map[string]int
+	Findings     []*db.Node
+	RichFindings []RichFinding
 }
 
 type findingView struct {
@@ -45,6 +72,46 @@ func parseFinding(n *db.Node) findingView {
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 
+var reSemiStepSplit = regexp.MustCompile(`；\s*|;\s+(?=(?:id=|page=|cmd=|ip=|GET\s+|POST\s+|PUT\s+|DELETE\s+|PATCH\s+|UNION\s+|Cookie:|Response|[0-9]+[).]\s*))`)
+
+func formatPoCMarkdown(poc string) string {
+	poc = strings.TrimSpace(poc)
+	if poc == "" {
+		return "_暂无 PoC 验证记录_\n\n"
+	}
+	// Split dense single-line evidence cleanly by newlines or step separators.
+	var steps []string
+	for _, line := range strings.Split(strings.ReplaceAll(poc, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := reSemiStepSplit.Split(line, -1)
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				steps = append(steps, p)
+			}
+		}
+	}
+	if len(steps) <= 1 {
+		return fencedBlock("", poc)
+	}
+	var out strings.Builder
+	for idx, s := range steps {
+		fmt.Fprintf(&out, "%d. %s\n", idx+1, s)
+	}
+	out.WriteByte('\n')
+	return out.String()
+}
+func fencedBlock(lang, body string) string {
+	fence := "```"
+	for strings.Contains(body, fence) {
+		fence += "`"
+	}
+	return fmt.Sprintf("%s%s\n%s\n%s\n\n", fence, lang, strings.TrimRight(body, "\r\n"), fence)
+}
+
 // Markdown renders the report.
 func Markdown(in Input) string {
 	var b strings.Builder
@@ -52,40 +119,123 @@ func Markdown(in Input) string {
 	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
+	findingCount := len(in.RichFindings)
+	if findingCount == 0 {
+		findingCount = len(in.Findings)
+	}
+
 	// summary
 	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(in.Findings))
+	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", findingCount)
 	fmt.Fprintf(&b, "- 资产：")
-	var types []string
-	for t := range in.AssetCounts {
-		types = append(types, t)
-	}
-	sort.Strings(types)
-	for i, t := range types {
-		if i > 0 {
-			b.WriteString("、")
+	if len(in.AssetCounts) == 0 {
+		b.WriteString("无")
+	} else {
+		var types []string
+		for t := range in.AssetCounts {
+			types = append(types, t)
 		}
-		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		sort.Strings(types)
+		for i, t := range types {
+			if i > 0 {
+				b.WriteString("、")
+			}
+			fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		}
 	}
 	b.WriteString("\n\n")
 
 	// findings
-	fmt.Fprintf(&b, "## 发现\n\n")
-	if len(in.Findings) == 0 {
+	fmt.Fprintf(&b, "## 漏洞详情\n\n")
+	if findingCount == 0 {
 		b.WriteString("_本次未确认漏洞。_\n\n")
-	} else {
-		fs := make([]findingView, 0, len(in.Findings))
-		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
-		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
-		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
-			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
-			if f.PoC != "" {
-				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
+		return b.String()
+	}
+
+	if len(in.RichFindings) > 0 {
+		items := append([]RichFinding(nil), in.RichFindings...)
+		sort.SliceStable(items, func(i, j int) bool { return sevRank[items[i].Severity] < sevRank[items[j].Severity] })
+		for i, f := range items {
+			title := nz(f.Name, nz(f.VulnClass, "未分类"))
+			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), title)
+
+			b.WriteString("#### 1. 漏洞名称\n\n")
+			fmt.Fprintf(&b, "- **名称**：%s\n", title)
+			if f.VulnClass != "" {
+				fmt.Fprintf(&b, "- **漏洞类型**：%s\n", f.VulnClass)
 			}
+			fmt.Fprintf(&b, "- **严重等级**：%s\n", nz(f.Severity, "info"))
+			if f.Status != "" {
+				fmt.Fprintf(&b, "- **当前状态**：%s\n", f.Status)
+			}
+			if s := strings.TrimSpace(f.Summary); s != "" {
+				fmt.Fprintf(&b, "- **漏洞简述**：%s\n", s)
+			}
+			b.WriteString("\n")
+
+			b.WriteString("#### 2. 资产地址\n\n")
+			if len(f.Assets) == 0 {
+				b.WriteString("- 暂未关联资产地址\n\n")
+			} else {
+				for _, a := range f.Assets {
+					fmt.Fprintf(&b, "- `%s`\n", a)
+				}
+				b.WriteString("\n")
+			}
+
+			b.WriteString("#### 3. PoC 验证\n\n")
+			b.WriteString(formatPoCMarkdown(f.PoC))
+			if rep := strings.TrimSpace(f.Report); rep != "" {
+				b.WriteString("**详细分析：**\n\n")
+				b.WriteString(rep)
+				b.WriteString("\n\n")
+			}
+
+			b.WriteString("#### 4. 真实请求\n\n")
+			if len(f.Traffic) == 0 {
+				b.WriteString("_暂未关联抓包请求报文_\n\n")
+			} else {
+				for idx, tr := range f.Traffic {
+					fmt.Fprintf(&b, "- **证据 #%d**（%s）：`%s %s`\n\n", idx+1, nz(tr.Role, "supporting"), nz(tr.Method, "HTTP"), tr.URL)
+					if tr.Note != "" {
+						fmt.Fprintf(&b, "  说明：%s\n\n", tr.Note)
+					}
+					b.WriteString(fencedBlock("http", nz(tr.Request, "（无请求报文）")))
+				}
+			}
+
+			b.WriteString("#### 5. 响应\n\n")
+			if len(f.Traffic) == 0 {
+				b.WriteString("_暂未关联抓包响应报文_\n\n")
+			} else {
+				for idx, tr := range f.Traffic {
+					fmt.Fprintf(&b, "- **证据 #%d 响应**（状态码 `%d`）：\n\n", idx+1, tr.Status)
+					b.WriteString(fencedBlock("http", nz(tr.Response, "（无响应报文）")))
+				}
+			}
+			b.WriteString("---\n\n")
 		}
+		return b.String()
+	}
+
+	fs := make([]findingView, 0, len(in.Findings))
+	for _, n := range in.Findings {
+		fs = append(fs, parseFinding(n))
+	}
+	sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+	for i, f := range fs {
+		title := nz(f.Name, nz(f.VulnClass, "未分类"))
+		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), title)
+		b.WriteString("#### 1. 漏洞名称\n\n")
+		fmt.Fprintf(&b, "- **名称**：%s\n", title)
+		if s := strings.TrimSpace(f.Summary); s != "" {
+			fmt.Fprintf(&b, "- **漏洞简述**：%s\n", s)
+		}
+		b.WriteString("\n#### 2. 资产地址\n\n- 暂未关联资产地址\n\n")
+		b.WriteString("#### 3. PoC 验证\n\n")
+		b.WriteString(formatPoCMarkdown(f.PoC))
+		b.WriteString("#### 4. 真实请求\n\n_暂未关联抓包请求报文_\n\n")
+		b.WriteString("#### 5. 响应\n\n_暂未关联抓包响应报文_\n\n")
 	}
 
 	return b.String()

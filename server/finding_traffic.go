@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
+	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -145,6 +146,47 @@ func trafficSummary(in *db.FindingTraffic) *db.FindingTraffic {
 	return &out
 }
 
+func (s *Server) autoMatchTrafficForFinding(ctx context.Context, f *db.DBFinding, assetMap map[int64]*db.Asset) []traffic.MatchedExchange {
+	if s == nil || s.m == nil || s.m.traffic == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return nil
+	}
+	var urls []string
+	for _, aid := range f.AssetIDs {
+		var a *db.Asset
+		if assetMap != nil {
+			a = assetMap[aid]
+		}
+		if a == nil && s.m.pg != nil {
+			a = s.resolveAssetIDs([]int64{aid})[aid]
+		}
+		if a == nil {
+			continue
+		}
+		switch {
+		case a.URL != "":
+			urls = append(urls, a.URL)
+		case a.Domain != "":
+			urls = append(urls, a.Domain)
+		case a.IP != "":
+			urls = append(urls, a.IP)
+		}
+	}
+	intentID := s.m.pg.FindingSourceIntentID(f.NodeID)
+	matched, err := s.m.traffic.MatchForFinding(ctx, traffic.FindingMatchQuery{
+		TaskID:    strconv.FormatInt(*f.TaskID, 10),
+		IntentID:  intentID,
+		AssetURLs: urls,
+		Evidence:  f.Evidence,
+		Summary:   f.Summary,
+		Limit:     5,
+	})
+	if err != nil {
+		log.Printf("[evidence] auto match traffic finding=%d: %v", f.ID, err)
+		return nil
+	}
+	return matched
+}
+
 func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.findingTrafficAccess(w, r, false)
 	if !ok {
@@ -155,7 +197,20 @@ func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
-	writeJSON(w, 200, trafficSummary(out))
+	summary := trafficSummary(out)
+	if len(summary.Bindings) == 0 && s.m.traffic != nil {
+		if f, ferr := s.m.pg.GetFinding(id); ferr == nil && f != nil {
+			matched := s.autoMatchTrafficForFinding(r.Context(), f, s.resolveAssetIDs(f.AssetIDs))
+			if len(matched) > 0 {
+				writeJSON(w, 200, struct {
+					*db.FindingTraffic
+					AutoMatched []traffic.MatchedExchange `json:"auto_matched"`
+				}{FindingTraffic: summary, AutoMatched: matched})
+				return
+			}
+		}
+	}
+	writeJSON(w, 200, summary)
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
