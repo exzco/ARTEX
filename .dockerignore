@@ -1,9 +1,14 @@
 .git
+.env
 **/node_modules
 web/.next
 web/out
+web/tsconfig.tsbuildinfo
 server/webui/dist
 /artex
+/dist
+config.json
+jwt.key
 data
 *.db
 transcripts

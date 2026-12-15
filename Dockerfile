@@ -1,45 +1,112 @@
-# syntax=docker/dockerfile:1
-#
-# 运行镜像（不在镜像里编译）：只装常用工具，放入**预编译好的 Linux 单二进制**。
-# 二进制由 CI 的 binaries job 交叉编译（纯 Go、无 QEMU），按目标架构放在
-# 构建上下文的 dist/<TARGETARCH>/artex。这样多架构构建时 arm64 只需模拟 apt 层，
-# 不再模拟 Next/Go 编译，速度快得多。
-#
-# 本地手动构建镜像时，先自行准备二进制：
-#   cd web && npm run build:static && cd ..
-#   cp -r web/out server/webui/dist
-#   CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
-#   docker build -t artex:local .
-FROM python:3.12-slim-bookworm
+# 本地多阶段编译 Dockerfile（无需拉取远程 Docker Hub 镜像）。
+# 默认基于宿主机本地已存在的 Debian 13 基础镜像（redis:latest，仅作干净 Debian trixie 底座，
+# 也可通过 --build-arg BASE_IMAGE=... 或 ARTEX_BASE_IMAGE 替换为其他 Debian 镜像），
+# 在容器内完成：
+#   Stage 1 (frontend-builder): 安装 Node.js 并静态导出 Next.js 前端 (web/out)
+#   Stage 2 (backend-builder):  安装 Go 工具链并编译内嵌前端的 Linux 单二进制 (-tags embedui)
+#   Stage 3 (runtime):          仅保留 Python3/常用工具/Playwright/Chromium 与 /app/artex 二进制
+ARG BASE_IMAGE=redis:latest
+
+FROM ${BASE_IMAGE} AS base-debian
+ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+      /etc/apt/sources.list.d/* /etc/apt/sources.list 2>/dev/null || true \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base-debian AS node-base
 ARG TARGETARCH
-# 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
-# Node 从 NodeSource 装 20.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap iptables \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+ARG NODE_VERSION=22.22.2
+ARG NODE_MIRROR=https://npmmirror.com/mirrors/node
+ARG NODE_MIRROR_FALLBACK=https://mirrors.tuna.tsinghua.edu.cn/nodejs-release
+ENV PATH=/usr/local/node/bin:${PATH}
+RUN case "${TARGETARCH:-amd64}" in \
+      amd64) node_arch="x64" ;; \
+      arm64) node_arch="arm64" ;; \
+      *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && url_path="v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+    && (curl -fsSL "${NODE_MIRROR}/${url_path}" -o /tmp/node.tar.xz \
+        || curl -fsSL "${NODE_MIRROR_FALLBACK}/${url_path}" -o /tmp/node.tar.xz) \
+    && mkdir -p /usr/local/node \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local/node --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && node -v && npm -v
+
+FROM node-base AS frontend-builder
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm config set registry "${NPM_REGISTRY}" \
+    && npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build:static
+
+FROM base-debian AS backend-builder
+ARG TARGETARCH
+ARG GO_VERSION=1.26.3
+ARG GO_MIRROR=https://golang.google.cn/dl
+ARG GO_MIRROR_FALLBACK=https://mirrors.aliyun.com/golang
+ARG GOPROXY_URL=https://goproxy.cn,direct
+ARG ARTEX_BUILD_VERSION=docker
+ENV GOPROXY=${GOPROXY_URL} \
+    CGO_ENABLED=0 \
+    PATH=/usr/local/go/bin:${PATH}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch="${TARGETARCH:-amd64}" \
+    && tar_name="go${GO_VERSION}.linux-${arch}.tar.gz" \
+    && (curl -fsSL "${GO_MIRROR}/${tar_name}" -o /tmp/go.tgz \
+        || curl -fsSL "${GO_MIRROR_FALLBACK}/${tar_name}" -o /tmp/go.tgz) \
+    && rm -rf /usr/local/go \
+    && tar -C /usr/local -xzf /tmp/go.tgz \
+    && rm -f /tmp/go.tgz \
+    && go version
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=frontend-builder /src/web/out ./server/webui/dist
+RUN GOOS=linux GOARCH="${TARGETARCH:-amd64}" \
+    go build -tags embedui -trimpath \
+      -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+      -o /out/artex ./cmd/artex
+
+FROM base-debian AS runtime
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ARG PLAYWRIGHT_MIRROR=https://npmmirror.com/mirrors/playwright
+ENV PATH=/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_MIRROR} \
+    PLAYWRIGHT_SKIP_BROWSER_GC=1
+# 安装 Python3 及 ARTEX 运行所需系统工具链。
+RUN rm -rf /app && mkdir -p /app /app/data \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+         python3 ripgrep wget vim git jq unzip \
+         dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap iptables \
     && rm -rf /var/lib/apt/lists/*
-# 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
-# @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
-# @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
-# 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
-# 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
-RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
-    && playwright-cli --help \
+COPY --from=node-base /usr/local/node /usr/local/node
+# 预装 Playwright MCP 与 CLI（全局）及 Chromium 浏览器和系统依赖，容器内首次启动即用。
+RUN npm config set registry "${NPM_REGISTRY}" \
+    && npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+    && npm cache clean --force \
+    && ln -sf /usr/local/node/bin/* /usr/local/bin/ \
+    && playwright-cli --help >/dev/null \
     && playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 WORKDIR /app
-# 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
-COPY dist/${TARGETARCH}/artex /app/artex
-# 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
-# 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，
-# 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
+COPY --from=backend-builder /out/artex /app/artex
+# 守护启动脚本：进程退出后按退出码决定是否重新拉起，并转发 SIGTERM 做优雅关闭。
 COPY start.sh /app/start.sh
 COPY deploy/ /app/deploy/
 RUN chmod +x /app/artex /app/start.sh /app/deploy/egress-lockdown.sh
 COPY skills/ /app/skills/
 # data/（SQLite + jwt.key）持久化点
+USER root
+STOPSIGNAL SIGTERM
 VOLUME ["/app/data"]
 EXPOSE 8787 8788
 ENTRYPOINT ["/app/start.sh"]

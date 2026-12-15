@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"os"
 	"strconv"
 	"strings"
 
@@ -132,4 +133,29 @@ func parseConvID(sessionID string) int64 {
 		return 0
 	}
 	return id
+}
+
+// egressSpec returns the code-owned, non-editable network-egress & lockdown
+// guidance appended to agent system prompts when an egress proxy or container
+// lockdown is active, preventing bypass attempts and retry loops on platform
+// rate limits or iptables REJECT errors.
+func egressSpec(proxyAddr, caCert string) string {
+	lockdown := strings.TrimSpace(os.Getenv("ARTEX_EGRESS_LOCKDOWN")) == "1"
+	if strings.TrimSpace(proxyAddr) == "" && !lockdown {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n**出口网络与防死循环规约**：")
+	if strings.TrimSpace(proxyAddr) != "" {
+		mode := "统一出口代理"
+		if strings.TrimSpace(caCert) != "" {
+			mode = "统一录制与审计代理"
+		}
+		b.WriteString("\n- 当前会话已配置" + mode + "并自动注入 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 及信任证书（`SSL_CERT_FILE`/`CURL_CA_BUNDLE`/`REQUESTS_CA_BUNDLE`）。所有目标探测必须走该代理通道；**禁止** `--noproxy`、`env -u`、清空代理环境变量或手写忽略代理的裸连接来绕过。")
+		b.WriteString("\n- 若收到 `【ARTEX 平台限流】`（HTTP 429 / `X-Artex-Guard: ratelimit`），说明触发平台出口频控而非目标 WAF：**禁止**继续高频重试或拉起高并发脚本，应降低并发、稍候再试或转为低频手工/静态验证。")
+	}
+	if lockdown {
+		b.WriteString("\n- 当前容器处于**安全出口隔离模式（iptables 强制白名单出网）**：未走代理直连外部/内网靶标的连接（如 `nmap`/裸 TCP/UDP 发包或忽略代理变量的请求）会被容器防火墙直接 `REJECT`（如 `Connection refused` / `No route to host` / `Operation not permitted`），**这不代表目标端口关闭或目标防御**。**严禁**反复换参数/换脚本重试直连或在容器内尝试修改防火墙规则；应改用遵循 `$HTTP_PROXY`/`$HTTPS_PROXY` 的 HTTP/HTTPS 工具或已开放的 MCP 服务，若某协议无法通过代理则如实记录为环境受限并立即停止无效重试。")
+	}
+	return b.String()
 }
