@@ -30,6 +30,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -74,6 +75,24 @@ CREATE TABLE IF NOT EXISTS blob_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
 `
+
+const indexPostMigrate = `
+CREATE INDEX IF NOT EXISTS idx_ex_task   ON exchanges(task_id);
+CREATE INDEX IF NOT EXISTS idx_ex_agent  ON exchanges(agent_role);
+CREATE INDEX IF NOT EXISTS idx_ex_policy ON exchanges(policy_action);
+`
+
+var exchangeColumnMigrations = []struct {
+	name string
+	ddl  string
+}{
+	{"task_id", `ALTER TABLE exchanges ADD COLUMN task_id TEXT NOT NULL DEFAULT ''`},
+	{"intent_id", `ALTER TABLE exchanges ADD COLUMN intent_id INTEGER NOT NULL DEFAULT 0`},
+	{"agent_role", `ALTER TABLE exchanges ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''`},
+	{"conv_id", `ALTER TABLE exchanges ADD COLUMN conv_id INTEGER NOT NULL DEFAULT 0`},
+	{"policy_action", `ALTER TABLE exchanges ADD COLUMN policy_action TEXT NOT NULL DEFAULT ''`},
+	{"note", `ALTER TABLE exchanges ADD COLUMN note TEXT NOT NULL DEFAULT ''`},
+}
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
 // must degrade to "no full-text search" rather than take the whole recorder down.
@@ -170,6 +189,11 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// connAttr maps loopback shim upstream local addresses (ClientConn.RemoteAddr)
+	// to the originating task/intent/agent attribution.
+	connAttr sync.Map // addr(string) -> Attribution
+	limiter  *rateLimiter
+	siem     atomic.Pointer[audit.Sink]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -195,7 +219,13 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	t := &Traffic{
+		dir:     dir,
+		addr:    addr,
+		db:      db,
+		closed:  make(chan struct{}),
+		limiter: newRateLimiter(DefaultRateLimitConfig()),
+	}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -283,11 +313,51 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
+	if err := migrateExchangeColumns(ctx, conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, indexPostMigrate); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] 全文索引不可用，正文搜索将被禁用（元数据搜索不受影响）：%v", err)
 		return nil
 	}
 	t.fts = true
+	return nil
+}
+
+func migrateExchangeColumns(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range exchangeColumnMigrations {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("migrate exchanges.%s: %w", col.name, err)
+		}
+	}
 	return nil
 }
 
@@ -383,10 +453,111 @@ func (t *Traffic) stopping() bool {
 }
 func (t *Traffic) DB() *sql.DB { return t.db }
 
-// sink is the go-mitmproxy addon that records completed exchanges.
+// SetAuditSink attaches an asynchronous SIEM audit sink to record traffic,
+// passthrough, and proxy rate-limit events.
+func (t *Traffic) SetAuditSink(s *audit.Sink) {
+	if t == nil {
+		return
+	}
+	t.siem.Store(s)
+}
+
+// SetRateLimitConfig replaces the proxy egress rate-limit policy.
+func (t *Traffic) SetRateLimitConfig(cfg RateLimitConfig) {
+	if t == nil || t.limiter == nil {
+		return
+	}
+	t.limiter.UpdateConfig(cfg)
+}
+
+// GetRateLimitConfig returns the active proxy egress rate-limit policy.
+func (t *Traffic) GetRateLimitConfig() RateLimitConfig {
+	if t == nil || t.limiter == nil {
+		return DefaultRateLimitConfig()
+	}
+	return t.limiter.Config()
+}
+
+// SetTaskRateLimit sets or clears a per-task egress rate-limit override.
+func (t *Traffic) SetTaskRateLimit(taskID string, ov *TaskRateLimit) {
+	if t == nil || t.limiter == nil {
+		return
+	}
+	t.limiter.SetTaskOverride(taskID, ov)
+}
+
+// sink is the go-mitmproxy addon that enforces rate limits and records completed
+// exchanges, passthrough tunnels, and blocked attempts.
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
+	if c != nil && c.Conn != nil && c.Conn.RemoteAddr() != nil {
+		s.t.connAttr.Delete(c.Conn.RemoteAddr().String())
+	}
+}
+
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f == nil || f.Request == nil {
+		return
+	}
+	attr := s.t.flowAttr(f)
+	host := ""
+	if f.Request.URL != nil {
+		host = f.Request.URL.Hostname()
+	}
+	if host == "" && f.Request.Raw() != nil {
+		host = hostOnly(f.Request.Raw().Host)
+	}
+	if strings.EqualFold(f.Request.Method, http.MethodConnect) {
+		if f.ConnContext != nil && !f.ConnContext.Intercept {
+			// Passthrough tunnel: cannot inspect inner HTTP requests, so enforce pacing
+			// once on tunnel establishment and record metadata so nothing disappears silently.
+			if s.t.limiter != nil {
+				rel, reason := s.t.limiter.Acquire(host, attr, s.t.closed)
+				if reason != "" {
+					s.t.recordRateLimited(f, host, attr, reason)
+					return
+				}
+				if rel != nil {
+					go func() {
+						<-f.Done()
+						rel()
+					}()
+				}
+			}
+			s.t.recordPassthroughTunnel(f, host, attr, "透明透传隧道（该 host 先前 MITM 协议兼容回退）")
+		}
+		return
+	}
+	if s.t.limiter == nil {
+		return
+	}
+	release, reason := s.t.limiter.Acquire(host, attr, s.t.closed)
+	if reason != "" {
+		body, _ := json.Marshal(map[string]string{
+			"error": "【ARTEX 平台限流】超出目标请求频率或并发上限：" + reason,
+		})
+		f.Response = &mproxy.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header: http.Header{
+				"Content-Type":  []string{"application/json; charset=utf-8"},
+				"X-Artex-Guard": []string{"ratelimit"},
+				"Retry-After":   []string{"1"},
+			},
+			Body: body,
+		}
+		s.t.recordRateLimited(f, host, attr, reason)
+		return
+	}
+	if release != nil {
+		go func() {
+			<-f.Done()
+			release()
+		}()
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -400,7 +571,14 @@ func (s *sink) Response(f *mproxy.Flow) {
 // the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
-func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
+func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.t.maybePassthrough(f, err)
+	s.t.recordErrorFlow(f, "request_error", err)
+}
+
+func (s *sink) HTTPConnectError(f *mproxy.Flow, err error) {
+	s.t.recordErrorFlow(f, "connect_error", err)
+}
 
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
@@ -430,6 +608,137 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
+func (t *Traffic) flowAttr(f *mproxy.Flow) Attribution {
+	if t == nil || f == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil || f.ConnContext.ClientConn.Conn == nil {
+		return Attribution{AgentRole: "global"}
+	}
+	addr := f.ConnContext.ClientConn.Conn.RemoteAddr()
+	if addr == nil {
+		return Attribution{AgentRole: "global"}
+	}
+	if v, ok := t.connAttr.Load(addr.String()); ok {
+		if attr, ok := v.(Attribution); ok {
+			return attr
+		}
+	}
+	return Attribution{AgentRole: "global"}
+}
+
+func (t *Traffic) nextID(now time.Time) string {
+	n := t.seq.Add(1)
+	return fmt.Sprintf("%d-%06d", now.Unix(), n%1000000)
+}
+
+func (t *Traffic) emitSIEM(eventType string, attr Attribution, payload map[string]any) {
+	s := t.siem.Load()
+	if s == nil {
+		return
+	}
+	s.Emit(audit.Event{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		EventType: eventType,
+		TaskID:    attr.TaskID,
+		IntentID:  attr.IntentID,
+		AgentRole: attr.AgentRole,
+		ConvID:    attr.ConvID,
+		Payload:   payload,
+	})
+}
+
+func (t *Traffic) recordPassthroughTunnel(f *mproxy.Flow, host string, attr Attribution, note string) {
+	rawURL := "https://" + host
+	if f != nil && f.Request != nil && f.Request.URL != nil && f.Request.URL.String() != "" {
+		rawURL = f.Request.URL.String()
+	}
+	t.recordMetaExchange(attr, host, http.MethodConnect, "/", rawURL, 0, "", "", "HTTP 0 (passthrough)", "passthrough", note, "traffic_passthrough")
+}
+
+func (t *Traffic) recordRateLimited(f *mproxy.Flow, host string, attr Attribution, reason string) {
+	method := http.MethodGet
+	tmpl := "/"
+	rawURL := "http://" + host + "/"
+	reqHead := ""
+	if f != nil && f.Request != nil {
+		if f.Request.Method != "" {
+			method = f.Request.Method
+		}
+		if f.Request.URL != nil {
+			tmpl = db.TemplatePath(f.Request.URL.EscapedPath())
+			if s := f.Request.URL.String(); s != "" {
+				rawURL = s
+			}
+			reqHead = fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+		}
+	}
+	t.recordMetaExchange(attr, host, method, tmpl, rawURL, http.StatusTooManyRequests, reqHead, "", "HTTP 429\nX-Artex-Guard: ratelimit\n", "rate_limited", reason, "traffic_rate_limited")
+}
+
+func (t *Traffic) recordErrorFlow(f *mproxy.Flow, kind string, err error) {
+	if f == nil || f.Request == nil || err == nil {
+		return
+	}
+	attr := t.flowAttr(f)
+	host := ""
+	method := f.Request.Method
+	tmpl := "/"
+	rawURL := ""
+	reqHead := ""
+	if f.Request.URL != nil {
+		host = f.Request.URL.Hostname()
+		tmpl = db.TemplatePath(f.Request.URL.EscapedPath())
+		rawURL = f.Request.URL.String()
+		reqHead = fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
+	}
+	if host == "" && f.Request.Raw() != nil {
+		host = hostOnly(f.Request.Raw().Host)
+	}
+	policyAction := kind
+	eventType := "traffic_passthrough"
+	if proxyCausedErr(err) {
+		policyAction = "passthrough"
+	}
+	t.recordMetaExchange(attr, host, method, tmpl, rawURL, 0, reqHead, "", "", policyAction, err.Error(), eventType)
+}
+
+func (t *Traffic) recordMetaExchange(attr Attribution, host, method, tmpl, rawURL string, status int, reqHead, reqBody, respHead, policyAction, note, eventType string) {
+	if t == nil || t.db == nil {
+		return
+	}
+	now := time.Now()
+	id := t.nextID(now)
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	tx, err := t.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id,agent_role,conv_id,policy_action,note)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)`,
+		id, now.Unix(), host, method, tmpl, rawURL, status, "", len(reqBody), 0,
+		attr.TaskID, attr.IntentID, attr.AgentRole, attr.ConvID, policyAction, note); err != nil {
+		return
+	}
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,NULL,?,?,NULL)`,
+		id, reqHead, []byte(reqBody), respHead, []byte(note)); err != nil {
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	t.emitSIEM(eventType, attr, map[string]any{
+		"id":            id,
+		"host":          host,
+		"method":        method,
+		"url":           rawURL,
+		"status":        status,
+		"policy_action": policyAction,
+		"note":          note,
+		"req_head":      reqHead,
+	})
+}
+
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
@@ -438,12 +747,12 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	attr := t.flowAttr(f)
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := t.nextID(now)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -463,10 +772,11 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,intent_id,agent_role,conv_id,policy_action,note)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		len(f.Request.Body), len(f.Response.Body),
+		attr.TaskID, attr.IntentID, attr.AgentRole, attr.ConvID, "recorded", "")
 	if err != nil {
 		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
 		return
@@ -506,7 +816,25 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		return
 	}
+	t.emitSIEM("traffic_exchange", attr, map[string]any{
+		"id":            id,
+		"host":          host,
+		"method":        method,
+		"url":           url,
+		"status":        f.Response.StatusCode,
+		"content_type":  ct,
+		"req_len":       len(f.Request.Body),
+		"resp_len":      len(f.Response.Body),
+		"req_head":      reqHead,
+		"req_body":      string(reqB.inline),
+		"req_blob":      reqB.hash,
+		"resp_head":     respHead,
+		"resp_body":     string(respB.inline),
+		"resp_blob":     respB.hash,
+		"policy_action": "recorded",
+	})
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -750,16 +1078,29 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 
 // ExchangeMeta is one row of the index (returned by Search).
 type ExchangeMeta struct {
-	ID          string `json:"id"`
-	TS          int64  `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URLTemplate string `json:"url_template"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
-	Path        string `json:"path"`
+	ID           string `json:"id"`
+	TS           int64  `json:"ts"`
+	Host         string `json:"host"`
+	Method       string `json:"method"`
+	URLTemplate  string `json:"url_template"`
+	URL          string `json:"url"`
+	Status       int    `json:"status"`
+	ContentType  string `json:"content_type"`
+	RespLen      int    `json:"resp_len"`
+	Path         string `json:"path"`
+	TaskID       string `json:"task_id,omitempty"`
+	IntentID     int64  `json:"intent_id,omitempty"`
+	AgentRole    string `json:"agent_role,omitempty"`
+	ConvID       int64  `json:"conv_id,omitempty"`
+	PolicyAction string `json:"policy_action,omitempty"`
+	Note         string `json:"note,omitempty"`
+}
+
+const exchangeMetaCols = `id,ts,host,method,url_template,url,status,content_type,resp_len,path,task_id,intent_id,agent_role,conv_id,policy_action,note`
+
+func scanExchangeMeta(s interface{ Scan(...any) error }, m *ExchangeMeta) error {
+	return s.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path,
+		&m.TaskID, &m.IntentID, &m.AgentRole, &m.ConvID, &m.PolicyAction, &m.Note)
 }
 
 // Search returns paged exchange metadata (never bodies).
@@ -767,7 +1108,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges`
+	q := `SELECT ` + exchangeMetaCols + ` FROM exchanges`
 	args := []any{}
 	if host != "" {
 		q += ` WHERE host=?`
@@ -783,7 +1124,7 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		if err := scanExchangeMeta(rows, &m); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -815,16 +1156,19 @@ func ftsQuote(s string) string {
 // of -1 skip the response-size bounds. An empty Sort/Order defaults to
 // newest-first by timestamp.
 type PageQuery struct {
-	Host    string // host substring
-	Method  string // exact method (case-insensitive)
-	Query   string // broad search box: metadata columns OR captured text
-	Body    string // content box: captured request/response text only (full-text)
-	Path    string // url_template substring — the vulnerability's path
-	Status  string // exact code ("404") or class bucket ("4xx")
-	RespMin int64  // minimum resp_len, or -1 when unset
-	RespMax int64  // maximum resp_len, or -1 when unset
-	Sort    string // ts | status | resp_len (default ts)
-	Order   string // asc | desc (default desc)
+	Host         string // host substring
+	Method       string // exact method (case-insensitive)
+	Query        string // broad search box: metadata columns OR captured text
+	Body         string // content box: captured request/response text only (full-text)
+	Path         string // url_template substring — the vulnerability's path
+	Status       string // exact code ("404") or class bucket ("4xx")
+	TaskID       string // optional exact task_id filter
+	AgentRole    string // optional exact agent_role filter
+	PolicyAction string // optional exact policy_action filter
+	RespMin      int64  // minimum resp_len, or -1 when unset
+	RespMax      int64  // maximum resp_len, or -1 when unset
+	Sort         string // ts | status | resp_len (default ts)
+	Order        string // asc | desc (default desc)
 }
 
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
@@ -886,6 +1230,15 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if cond, sargs, ok := statusFilter(f.Status); ok {
 		add(cond, sargs...)
 	}
+	if tid := strings.TrimSpace(f.TaskID); tid != "" {
+		add("task_id=?", tid)
+	}
+	if role := strings.TrimSpace(f.AgentRole); role != "" {
+		add("agent_role=?", role)
+	}
+	if pa := strings.TrimSpace(f.PolicyAction); pa != "" {
+		add("policy_action=?", pa)
+	}
 	if f.RespMin >= 0 {
 		add("resp_len>=?", f.RespMin)
 	}
@@ -925,7 +1278,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
 	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
+	sel := `SELECT ` + exchangeMetaCols + ` FROM exchanges` +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
 	rs, err := t.db.Query(sel, qargs...)
@@ -935,7 +1288,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	defer rs.Close()
 	for rs.Next() {
 		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		if err := scanExchangeMeta(rs, &m); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, m)
@@ -1904,7 +2257,7 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
+	q := `SELECT ` + exchangeMetaCols + ` FROM exchanges WHERE 1=1`
 	args := []any{}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
@@ -1951,7 +2304,7 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	var out []ExchangeMeta
 	for rows.Next() {
 		var m ExchangeMeta
-		if err := rows.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		if err := scanExchangeMeta(rows, &m); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

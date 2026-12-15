@@ -36,7 +36,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 	if err := ic.SetEnabledTools([]string{"ApprovalAuditProbe"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, AskTimeoutSeconds: 1, AskTimeoutAction: "allow"}); err != nil {
+	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, FailAction: "allow", AskTimeoutSeconds: 1, AskTimeoutAction: "allow"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -137,4 +137,52 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("model_fallback_fail_closed_default", func(t *testing.T) {
+		if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, AskTimeoutSeconds: 1, AskTimeoutAction: "deny"}); err != nil {
+			t.Fatal(err)
+		}
+		ic.SetReviewer(func(context.Context, int64, string, intercept.ReviewInput) (intercept.Decision, error) {
+			return intercept.Decision{Action: "invalid", Message: "parse failure", ProfileID: 7}, nil
+		})
+		g := guard.NewWithInterceptor(ic)
+		taskID := "approval-lifecycle-fail-closed"
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskID) })
+		ctx := intercept.WithTaskContext(t.Context(), taskID, "test-agent", nil)
+		executions := 0
+		turn := 0
+		provider := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
+			turn++
+			events := []llm.StreamEvent{{Type: llm.SETextDelta, Text: "done"}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
+			if turn == 1 {
+				events = []llm.StreamEvent{
+					{Type: llm.SEToolUseStart, ToolID: "probe-fc", ToolName: "ApprovalAuditProbe"},
+					{Type: llm.SEToolInputJSON, Text: `{}`}, {Type: llm.SEMessageDelta, StopReason: "tool_use"},
+				}
+			}
+			for _, event := range events {
+				if !yield(event, nil) {
+					return
+				}
+			}
+		}}
+		probe := tool.Build(tool.Spec{Name: "ApprovalAuditProbe", Schema: map[string]any{"type": "object"},
+			Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
+				executions++
+				return tool.Text("should not execute"), nil
+			},
+		})
+		_, _, err := captureRun(ctx, agentcore.Options{Provider: provider, Tools: []tool.CoreTool{probe}, Hooks: g.Hooks(),
+			PermissionMode: permission.ModeBypass, WorkingDir: t.TempDir(), MaxTurns: 2}, "fail closed default", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if executions != 0 {
+			t.Fatalf("fail-closed default allowed execution %d times", executions)
+		}
+		rows, err := d.ListTaskIntercepts(taskID)
+		if err != nil || len(rows) != 1 || rows[0].Status != "denied" {
+			t.Fatalf("expected denied row on fail-closed fallback, rows=%+v err=%v", rows, err)
+		}
+	})
 }

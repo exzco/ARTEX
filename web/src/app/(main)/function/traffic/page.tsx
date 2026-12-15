@@ -134,6 +134,10 @@ export default function TrafficPage() {
   const [respMinQ, setRespMinQ] = React.useState("");
   const [respMax, setRespMax] = React.useState("");
   const [respMaxQ, setRespMaxQ] = React.useState("");
+  const [taskId, setTaskId] = React.useState("");
+  const [taskIdQ, setTaskIdQ] = React.useState("");
+  const [agentRole, setAgentRole] = React.useState("all");
+  const [policyAction, setPolicyAction] = React.useState("all");
   const [sort, setSort] = useStoredSortPreference<SortField>(SORT_STORAGE_KEY, SORT_FIELDS, "ts", "desc");
 
   const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
@@ -175,8 +179,16 @@ export default function TrafficPage() {
     const t = setTimeout(() => setRespMaxQ(respMax.trim()), 300);
     return () => clearTimeout(t);
   }, [respMax]);
+  React.useEffect(() => {
+    const t = setTimeout(() => setTaskIdQ(taskId.trim()), 300);
+    return () => clearTimeout(t);
+  }, [taskId]);
 
-  const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
+  const hasAdvancedFilter =
+    Boolean(bodyQ || pathQ || respMinQ || respMaxQ || taskIdQ) ||
+    statusFilter !== "all" ||
+    agentRole !== "all" ||
+    policyAction !== "all";
   const resetAdvancedFilters = () => {
     setBody("");
     setBodyQ("");
@@ -187,13 +199,31 @@ export default function TrafficPage() {
     setRespMinQ("");
     setRespMax("");
     setRespMaxQ("");
+    setTaskId("");
+    setTaskIdQ("");
+    setAgentRole("all");
+    setPolicyAction("all");
   };
 
   // Any filter/size/sort change resets to the first page.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  }, [
+    hostQ,
+    queryQ,
+    method,
+    size,
+    bodyQ,
+    pathQ,
+    statusFilter,
+    respMinQ,
+    respMaxQ,
+    taskIdQ,
+    agentRole,
+    policyAction,
+    sort,
+  ]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
@@ -206,6 +236,9 @@ export default function TrafficPage() {
           body: bodyQ,
           path: pathQ,
           status: statusFilter,
+          taskId: taskIdQ,
+          agentRole,
+          policyAction,
           respMin: respMinQ,
           respMax: respMaxQ,
           sort: sort.field,
@@ -235,7 +268,7 @@ export default function TrafficPage() {
       alive = false;
       clearInterval(t);
     };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, taskIdQ, agentRole, policyAction, sort, reloadTick]);
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -594,6 +627,39 @@ export default function TrafficPage() {
             className="h-8 w-24"
           />
         </div>
+        <div className="relative w-28">
+          <Input
+            placeholder="任务 ID"
+            value={taskId}
+            onChange={(e) => setTaskId(e.target.value)}
+            className="h-8 font-mono text-xs"
+          />
+        </div>
+        <Select value={agentRole} onValueChange={setAgentRole}>
+          <SelectTrigger size="sm" className="w-28">
+            <SelectValue placeholder="角色" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部角色</SelectItem>
+            <SelectItem value="worker">worker</SelectItem>
+            <SelectItem value="planner">planner</SelectItem>
+            <SelectItem value="mainagent">mainagent</SelectItem>
+            <SelectItem value="enrich">enrich</SelectItem>
+            <SelectItem value="global">global</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select value={policyAction} onValueChange={setPolicyAction}>
+          <SelectTrigger size="sm" className="w-32">
+            <SelectValue placeholder="处置策略" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">全部策略</SelectItem>
+            <SelectItem value="recorded">正常录制</SelectItem>
+            <SelectItem value="passthrough">透明透传</SelectItem>
+            <SelectItem value="rate_limited">平台限流</SelectItem>
+            <SelectItem value="request_error">请求错误</SelectItem>
+          </SelectContent>
+        </Select>
         {hasAdvancedFilter ? (
           <Button variant="ghost" size="sm" className="h-8" onClick={resetAdvancedFilters}>
             <FilterXIcon className="size-3.5" />
@@ -655,6 +721,7 @@ export default function TrafficPage() {
                     onSort={toggleSort}
                     className="w-20"
                   />
+                  <TableHead className="w-40">归因 / 策略</TableHead>
                   <TableHead className="w-36">content-type</TableHead>
                   <SortableHead
                     field="resp_len"
@@ -702,13 +769,41 @@ export default function TrafficPage() {
                         {e.status}
                       </span>
                     </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {e.task_id ? (
+                          <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px]">
+                            #{e.task_id}
+                          </Badge>
+                        ) : null}
+                        {e.agent_role ? (
+                          <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px]">
+                            {e.agent_role}
+                          </Badge>
+                        ) : null}
+                        {e.policy_action === "rate_limited" ? (
+                          <Badge variant="destructive" className="h-5 px-1.5 text-[10px]" title={e.note}>
+                            限流 429
+                          </Badge>
+                        ) : null}
+                        {e.policy_action === "passthrough" ? (
+                          <Badge
+                            variant="outline"
+                            className="h-5 border-amber-500/40 px-1.5 text-[10px] text-amber-600 dark:text-amber-400"
+                            title={e.note}
+                          >
+                            透传
+                          </Badge>
+                        ) : null}
+                      </div>
+                    </TableCell>
                     <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
                     <TableCell className="text-right text-xs tabular-nums">{fmtBytes(e.resp_len)}</TableCell>
                   </TableRow>
                 ))}
                 {exchanges.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={9} className="py-12 text-center text-sm text-muted-foreground">
                       {traffic === null ? "加载中…" : "没有匹配的流量。"}
                     </TableCell>
                   </TableRow>
@@ -740,6 +835,15 @@ export default function TrafficPage() {
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
+                {(selected.task_id || selected.agent_role || selected.policy_action || selected.note) && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                    {selected.task_id && <Badge variant="outline">task #{selected.task_id}</Badge>}
+                    {selected.intent_id ? <Badge variant="outline">intent #{selected.intent_id}</Badge> : null}
+                    {selected.agent_role && <Badge variant="secondary">{selected.agent_role}</Badge>}
+                    {selected.policy_action && <Badge variant="secondary">{selected.policy_action}</Badge>}
+                    {selected.note && <span className="text-muted-foreground">{selected.note}</span>}
+                  </div>
+                )}
               </SheetHeader>
               <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
                 <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">

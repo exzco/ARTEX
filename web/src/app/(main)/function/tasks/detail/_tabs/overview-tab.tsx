@@ -701,6 +701,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskInterceptRulesCard taskId={taskId} />
+      <TaskRateLimitCard taskId={taskId} task={task} onUpdated={setTask} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -1316,6 +1317,102 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function TaskRateLimitCard({
+  taskId,
+  task,
+  onUpdated,
+}: {
+  taskId: string;
+  task: Task | null;
+  onUpdated: (t: Task) => void;
+}) {
+  const [qps, setQps] = React.useState(String(task?.rate_limit_qps ?? 0));
+  const [burst, setBurst] = React.useState(String(task?.rate_limit_burst ?? 0));
+  const [concurrency, setConcurrency] = React.useState(String(task?.rate_limit_concurrency ?? 0));
+  const [saving, setSaving] = React.useState(false);
+  const [msg, setMsg] = React.useState("");
+
+  React.useEffect(() => {
+    setQps(String(task?.rate_limit_qps ?? 0));
+    setBurst(String(task?.rate_limit_burst ?? 0));
+    setConcurrency(String(task?.rate_limit_concurrency ?? 0));
+  }, [task?.rate_limit_qps, task?.rate_limit_burst, task?.rate_limit_concurrency]);
+
+  const save = async () => {
+    const q = Math.max(0, Number(qps) || 0);
+    const b = Math.max(0, Math.floor(Number(burst) || 0));
+    const c = Math.max(0, Math.floor(Number(concurrency) || 0));
+    setSaving(true);
+    setMsg("");
+    try {
+      const updated = await api.updateTaskRateLimit(taskId, {
+        rate_limit_qps: q,
+        rate_limit_burst: b,
+        rate_limit_concurrency: c,
+      });
+      onUpdated(updated);
+      setMsg("已生效");
+    } catch (e) {
+      setMsg(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ActivityIcon className="size-4 text-primary" /> 任务出口频率限制覆盖
+          <span className="text-muted-foreground text-xs font-normal">
+            （0 = 继承系统全局默认；修改后实时对统一代理生效）
+          </span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-wrap items-end gap-3">
+        <div className="grid gap-1">
+          <span className="text-xs text-muted-foreground">单目标 QPS</span>
+          <Input
+            type="number"
+            step="0.5"
+            min={0}
+            className="h-8 w-32 font-mono text-xs"
+            value={qps}
+            disabled={saving}
+            onChange={(e) => setQps(e.target.value)}
+          />
+        </div>
+        <div className="grid gap-1">
+          <span className="text-xs text-muted-foreground">突发令牌 (Burst)</span>
+          <Input
+            type="number"
+            min={0}
+            className="h-8 w-32 font-mono text-xs"
+            value={burst}
+            disabled={saving}
+            onChange={(e) => setBurst(e.target.value)}
+          />
+        </div>
+        <div className="grid gap-1">
+          <span className="text-xs text-muted-foreground">单目标最大并发</span>
+          <Input
+            type="number"
+            min={0}
+            className="h-8 w-32 font-mono text-xs"
+            value={concurrency}
+            disabled={saving}
+            onChange={(e) => setConcurrency(e.target.value)}
+          />
+        </div>
+        <Button size="sm" variant="outline" disabled={saving} onClick={() => void save()}>
+          {saving ? "保存中…" : "保存限流覆盖"}
+        </Button>
+        {msg && <span className="text-xs text-muted-foreground">{msg}</span>}
       </CardContent>
     </Card>
   );

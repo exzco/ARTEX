@@ -3088,6 +3088,9 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
+  const [rlQps, setRlQps] = React.useState(""); // 任务级代理 QPS 覆盖 (空/0=继承全局)
+  const [rlBurst, setRlBurst] = React.useState(""); // 任务级突发令牌覆盖
+  const [rlConcurrency, setRlConcurrency] = React.useState(""); // 任务级并发上限覆盖
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3154,6 +3157,9 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        rateLimitQps: Math.max(0, Number(rlQps) || 0),
+        rateLimitBurst: Math.max(0, Math.floor(Number(rlBurst) || 0)),
+        rateLimitConcurrency: Math.max(0, Math.floor(Number(rlConcurrency) || 0)),
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3172,6 +3178,9 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
+      setRlQps("");
+      setRlBurst("");
+      setRlConcurrency("");
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3396,6 +3405,33 @@ function CreateTaskSheet({
                     默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
                     态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
                   </p>
+                </div>
+                <div className="grid gap-2">
+                  <Label>代理出口限流覆盖（可选，留空/0 = 继承系统全局默认）</Label>
+                  <div className="grid grid-cols-3 gap-2">
+                    <Input
+                      type="number"
+                      step="0.5"
+                      min={0}
+                      placeholder="QPS（0=默认）"
+                      value={rlQps}
+                      onChange={(e) => setRlQps(e.target.value)}
+                    />
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="突发 Burst"
+                      value={rlBurst}
+                      onChange={(e) => setRlBurst(e.target.value)}
+                    />
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="最大并发"
+                      value={rlConcurrency}
+                      onChange={(e) => setRlConcurrency(e.target.value)}
+                    />
+                  </div>
                 </div>
               </CollapsibleContent>
             </Collapsible>

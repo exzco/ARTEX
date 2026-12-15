@@ -37,3 +37,27 @@ func TestPreToolUsePassthrough(t *testing.T) {
 }
 
 var _ = hook.PreToolUse
+
+func TestUnwrapExecuteExtraToolAndPlatformRateLimitAttribution(t *testing.T) {
+	g := New()
+	wrapped, _ := json.Marshal(map[string]any{
+		"tool_name": "mcp__browser__browser_navigate",
+		"params":    map[string]string{"url": "https://target.example.com/admin"},
+	})
+	b, _, _ := g.Hooks().PreToolUse(context.Background(), "ExecuteExtraTool", wrapped)
+	if b {
+		t.Fatal("expected passthrough without interceptor")
+	}
+	entries := g.Audit()
+	if len(entries) != 1 || entries[0].Tool != "mcp__browser__browser_navigate" {
+		t.Fatalf("expected unwrapped inner tool name in audit, got %+v", entries)
+	}
+
+	// Platform 429 must not increment target-WAF "blocked" attribution.
+	g.Hooks().PostToolUse(context.Background(), "Bash", []byte(`{}`), []byte(`{"error":"【ARTEX 平台限流】超出 QPS"}`), false)
+	g.Hooks().PostToolUse(context.Background(), "WebFetch", []byte(`{}`), []byte(`HTTP 403 Forbidden by Cloudflare WAF`), false)
+	attr := g.Attributions()
+	if attr["blocked"] != 1 || attr["ok"] != 1 {
+		t.Fatalf("expected blocked=1 ok=1 (excluding platform 429), got %+v", attr)
+	}
+}

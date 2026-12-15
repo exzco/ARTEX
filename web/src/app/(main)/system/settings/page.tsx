@@ -2,7 +2,16 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CpuIcon,
+  FlaskConicalIcon,
+  GaugeIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -13,7 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { RateLimitConfig, Settings, SIEMConfig, SIEMStats } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 
@@ -43,6 +52,32 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // 统一代理出口限流默认值。
+  const [rateLimit, setRateLimit] = React.useState<RateLimitConfig>({
+    enabled: true,
+    default_qps: 20,
+    default_burst: 40,
+    max_concurrency: 16,
+    queue_timeout_ms: 15000,
+    max_queue_depth: 64,
+  });
+  const [savingRateLimit, setSavingRateLimit] = React.useState(false);
+  // SIEM 实时审计外发配置。
+  const [siem, setSIEM] = React.useState<SIEMConfig>({
+    enabled: false,
+    file_enabled: false,
+    file_path: "",
+    syslog_enabled: false,
+    syslog_network: "udp",
+    syslog_addr: "",
+    syslog_tag: "artex-guard",
+    webhook_enabled: false,
+    webhook_url: "",
+    webhook_timeout_ms: 3000,
+  });
+  const [siemStats, setSIEMStats] = React.useState<SIEMStats>({ sent: 0, failed: 0, dropped: 0 });
+  const [savingSIEM, setSavingSIEM] = React.useState(false);
+  const [testingSIEM, setTestingSIEM] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -60,6 +95,9 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    if (s.rate_limit) setRateLimit(s.rate_limit);
+    if (s.siem) setSIEM(s.siem);
+    if (s.siem_stats) setSIEMStats(s.siem_stats);
   }, []);
 
   const saveWorkers = () => {
@@ -107,14 +145,40 @@ export default function SystemSettingsPage() {
       .finally(() => setLoaded(true));
   }, [apply]);
 
-  const toggleTraffic = (v: boolean) => {
-    setTrafficCapture(v); // optimistic
-    setSaving(true);
+  const saveRateLimit = () => {
+    setSavingRateLimit(true);
     api
-      .setSettings({ traffic_capture: v })
-      .then(apply)
-      .catch(() => setTrafficCapture(!v)) // revert on failure
-      .finally(() => setSaving(false));
+      .setSettings({ rate_limit: rateLimit })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存代理频率与并发限制策略");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingRateLimit(false));
+  };
+
+  const saveSIEM = () => {
+    setSavingSIEM(true);
+    api
+      .setSettings({ siem })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存 SIEM 审计外发配置");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSIEM(false));
+  };
+
+  const testSIEM = () => {
+    setTestingSIEM(true);
+    api
+      .testSIEM(siem)
+      .then((r) => {
+        if (r.ok) toast.success("SIEM 测试事件外发成功");
+        else toast.error("SIEM 测试外发失败：" + (r.error || "未知错误"));
+      })
+      .catch((e) => toast.error("SIEM 测试外发失败：" + (e as Error).message))
+      .finally(() => setTestingSIEM(false));
   };
 
   const toggleInjectPlanner = (v: boolean) => {
@@ -272,26 +336,18 @@ export default function SystemSettingsPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <RadioTowerIcon className="size-4" />
-              流量捕获
+              流量捕获与统一代理（强制常开）
             </CardTitle>
             <CardDescription>
-              开启后，所有 Agent 的 HTTP 流量经记录代理全量落库，并向 Agent 注入 traffic_search / traffic_get
-              工具与代理配置（提示词含代理说明）。
-              <br />
-              关闭（默认）时不记录任何流量：Agent
-              <b>不会</b>拿到代理配置与流量工具，提示词也<b>不含</b>代理相关内容。切换后会即时重建 Agent 生效。
+              所有 Agent、Bash 子命令、MCP 与自定义 HTTP/脚本工具的目标出网流量均强制经过统一录制代理全量落库与归因（按
+              task_id / intent_id / agent_role），并在后台保持常开不可关闭。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
+              {trafficCapture ? "已强制开启 · 全量记录与出口归因生效中" : "代理未就绪"}
             </Label>
-            <Switch
-              id="traffic-capture"
-              checked={trafficCapture}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleTraffic}
-            />
+            <Switch id="traffic-capture" checked={trafficCapture} disabled />
           </CardContent>
         </Card>
 
@@ -440,12 +496,11 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               这是网络搜索的<b>总开关 + 来源配置</b>。开启后，才能在<b>每个 Agent 的配置</b>里单独选择是否启用
-              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。网络搜索<b>不走</b>
-              记录代理，独立于流量捕获。
+              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。非 DeepSeek 网络搜索会经统一记录代理出网；DeepSeek 服务端搜索不经过代理。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -672,6 +727,209 @@ export default function SystemSettingsPage() {
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
                 保存
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <GaugeIcon className="size-4" />
+              代理出口频率与并发限制（默认全局）
+            </CardTitle>
+            <CardDescription>
+              在统一代理出口按「任务 × 目标主机」平滑限流；队列超时或溢出时返回平台 429 并记录到流量库与
+              SIEM（具体任务可在任务概览页独立覆盖）。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="ratelimit-enabled" className="text-sm font-normal text-muted-foreground">
+                启用出口限流
+              </Label>
+              <Switch
+                id="ratelimit-enabled"
+                checked={rateLimit.enabled}
+                disabled={!loaded || savingRateLimit}
+                onCheckedChange={(v) => setRateLimit((c) => ({ ...c, enabled: v }))}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">默认 QPS</Label>
+                <Input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  value={rateLimit.default_qps}
+                  disabled={!loaded || savingRateLimit}
+                  onChange={(e) => setRateLimit((c) => ({ ...c, default_qps: Number(e.target.value) || 0 }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">突发令牌 (Burst)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={rateLimit.default_burst}
+                  disabled={!loaded || savingRateLimit}
+                  onChange={(e) => setRateLimit((c) => ({ ...c, default_burst: Number(e.target.value) || 0 }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">最大并发</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={rateLimit.max_concurrency}
+                  disabled={!loaded || savingRateLimit}
+                  onChange={(e) => setRateLimit((c) => ({ ...c, max_concurrency: Number(e.target.value) || 0 }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">排队超时 (ms)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={rateLimit.queue_timeout_ms}
+                  disabled={!loaded || savingRateLimit}
+                  onChange={(e) => setRateLimit((c) => ({ ...c, queue_timeout_ms: Number(e.target.value) || 0 }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">最大队列深度</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={rateLimit.max_queue_depth}
+                  disabled={!loaded || savingRateLimit}
+                  onChange={(e) => setRateLimit((c) => ({ ...c, max_queue_depth: Number(e.target.value) || 0 }))}
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button onClick={saveRateLimit} disabled={!loaded || savingRateLimit}>
+                {savingRateLimit ? "保存中…" : "保存限流策略"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheckIcon className="size-4" />
+              SIEM 安全审计实时外发
+            </CardTitle>
+            <CardDescription>
+              将工具调用安全护栏裁决（tool_guard）、代理全量往来（traffic_exchange）、透传元数据与平台限流事件异步结构化外发。
+              <span className="ml-2 font-mono text-xs">
+                （已发 {siemStats.sent} · 失败 {siemStats.failed} · 丢弃 {siemStats.dropped}）
+              </span>
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="siem-enabled" className="text-sm font-normal text-muted-foreground">
+                启用 SIEM 异步外发
+              </Label>
+              <Switch
+                id="siem-enabled"
+                checked={siem.enabled}
+                disabled={!loaded || savingSIEM}
+                onCheckedChange={(v) => setSIEM((c) => ({ ...c, enabled: v }))}
+              />
+            </div>
+
+            <div className="grid gap-2 rounded-md border p-2.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-medium">JSONL 审计日志文件</Label>
+                <Switch
+                  checked={siem.file_enabled}
+                  disabled={!loaded || savingSIEM}
+                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, file_enabled: v }))}
+                />
+              </div>
+              {siem.file_enabled && (
+                <Input
+                  className="font-mono text-xs"
+                  placeholder="/app/data/audit/siem.jsonl"
+                  value={siem.file_path}
+                  disabled={!loaded || savingSIEM}
+                  onChange={(e) => setSIEM((c) => ({ ...c, file_path: e.target.value }))}
+                />
+              )}
+            </div>
+
+            <div className="grid gap-2 rounded-md border p-2.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-medium">Syslog (RFC3164)</Label>
+                <Switch
+                  checked={siem.syslog_enabled}
+                  disabled={!loaded || savingSIEM}
+                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, syslog_enabled: v }))}
+                />
+              </div>
+              {siem.syslog_enabled && (
+                <div className="grid grid-cols-3 gap-2">
+                  <Select
+                    value={siem.syslog_network || "udp"}
+                    onValueChange={(v) => setSIEM((c) => ({ ...c, syslog_network: v }))}
+                  >
+                    <SelectTrigger className="text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="udp">UDP</SelectItem>
+                      <SelectItem value="tcp">TCP</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Input
+                    className="col-span-2 font-mono text-xs"
+                    placeholder="127.0.0.1:514"
+                    value={siem.syslog_addr}
+                    onChange={(e) => setSIEM((c) => ({ ...c, syslog_addr: e.target.value }))}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="grid gap-2 rounded-md border p-2.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs font-medium">Webhook HTTP POST</Label>
+                <Switch
+                  checked={siem.webhook_enabled}
+                  disabled={!loaded || savingSIEM}
+                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, webhook_enabled: v }))}
+                />
+              </div>
+              {siem.webhook_enabled && (
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <Input
+                    className="font-mono text-xs sm:col-span-2"
+                    placeholder="https://siem.example.com/ingest"
+                    value={siem.webhook_url}
+                    onChange={(e) => setSIEM((c) => ({ ...c, webhook_url: e.target.value }))}
+                  />
+                  <Input
+                    type="number"
+                    min={100}
+                    className="font-mono text-xs"
+                    placeholder="超时 ms"
+                    value={siem.webhook_timeout_ms}
+                    onChange={(e) => setSIEM((c) => ({ ...c, webhook_timeout_ms: Number(e.target.value) || 3000 }))}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={testSIEM} disabled={!loaded || testingSIEM}>
+                {testingSIEM ? "测试中…" : "测试外发"}
+              </Button>
+              <Button onClick={saveSIEM} disabled={!loaded || savingSIEM}>
+                {savingSIEM ? "保存中…" : "保存 SIEM 配置"}
               </Button>
             </div>
           </CardContent>

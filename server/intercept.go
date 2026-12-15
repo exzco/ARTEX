@@ -22,10 +22,86 @@ import (
 // calls, so judge spend can be queried apart from the worker/planner/main lanes.
 const judgeWorkerLane = "judge"
 
-// chatGuard returns a guard wired with the manager's interceptor, used for chat
-// conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
+// chatGuard returns a guard wired with the manager's interceptor and SIEM sink,
+// used for chat conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	g := guard.NewWithInterceptor(s.m.interceptor)
+	g.SetAuditSink(s.m.siem)
+	return g
+}
+
+// GuardPolicyProviderForTask returns a live server-owned policy resolver feeding
+// task scope, global/task asset intercept rules, and task constraints into
+// the small-model tool guardrail (trusted config, separate from agent prose).
+func (m *Manager) GuardPolicyProviderForTask(taskID string, store *db.ExplorationStore) intercept.GuardPolicyProvider {
+	return func() intercept.GuardPolicy {
+		var gp intercept.GuardPolicy
+		if m == nil {
+			return gp
+		}
+		var numericTaskID int64
+		if strings.TrimSpace(taskID) != "" {
+			numericTaskID, _ = strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+		}
+		if m.assets != nil && numericTaskID > 0 {
+			if scopes, err := m.assets.ListTaskScope(numericTaskID); err == nil {
+				for _, sc := range scopes {
+					val := sc.Domain
+					if val == "" {
+						val = sc.Net
+					}
+					if val == "" {
+						val = sc.CompanyName
+					}
+					if val == "" {
+						val = sc.Value
+					}
+					if val != "" {
+						gp.Scope = append(gp.Scope, sc.Kind+":"+val)
+					}
+				}
+			}
+			if rules, err := m.assets.ListTaskInterceptRules(numericTaskID); err == nil {
+				for _, r := range rules {
+					if !r.Enabled {
+						continue
+					}
+					act := r.Action
+					if act == "" {
+						act = "block"
+					}
+					gp.AssetRules = append(gp.AssetRules, fmt.Sprintf("[task %s] %s:%s", act, r.Kind, r.Pattern))
+				}
+			}
+		}
+		if m.pg != nil {
+			if rules, err := m.pg.ListAssetInterceptRules(); err == nil {
+				for _, r := range rules {
+					if !r.Enabled {
+						continue
+					}
+					gp.AssetRules = append(gp.AssetRules, fmt.Sprintf("[global block] %s:%s", r.Kind, r.Pattern))
+				}
+			}
+		}
+		if store != nil {
+			if cs, err := store.ListConstraints(); err == nil {
+				for _, c := range cs {
+					if strings.TrimSpace(c.Text) != "" {
+						gp.Constraints = append(gp.Constraints, fmt.Sprintf("[%s] %s", c.Kind, strings.TrimSpace(c.Text)))
+					}
+				}
+			}
+		}
+		return gp
+	}
+}
+
+// GuardContext attaches both task attribution/ask handling and trusted server
+// guardrail policy onto ctx for any agent role (planner, worker, mainagent, chat).
+func (m *Manager) GuardContext(ctx context.Context, taskID, agentLabel string, emit func(db.Activity), store *db.ExplorationStore) context.Context {
+	ctx = intercept.WithTaskContext(ctx, taskID, agentLabel, emit)
+	return intercept.WithGuardPolicy(ctx, m.GuardPolicyProviderForTask(taskID, store))
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
@@ -436,6 +512,10 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 	case "allow", "deny":
 	default:
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
+		return
+	}
+	if req.ContextSteps < 0 {
+		writeErr(w, 400, "context_steps 不能为负数")
 		return
 	}
 	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {

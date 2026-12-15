@@ -13,12 +13,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -92,22 +94,69 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// ClientOptions configures transport security and proxy routing for a remote MCP client.
+type ClientOptions struct {
+	Headers    map[string]string
+	Insecure   bool
+	ProxyURL   string
+	CACertPath string
+}
+
+func buildHTTPClient(opts ClientOptions, timeout time.Duration) (*http.Client, error) {
+	hc := &http.Client{Timeout: timeout}
+	needTransport := opts.Insecure || strings.TrimSpace(opts.ProxyURL) != "" || strings.TrimSpace(opts.CACertPath) != ""
+	if !needTransport {
+		return hc, nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyRaw := strings.TrimSpace(opts.ProxyURL); proxyRaw != "" {
+		pu, err := url.Parse(proxyRaw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mcp proxy url %q: %w", proxyRaw, err)
+		}
+		tr.Proxy = http.ProxyURL(pu)
+	}
+	tlsCfg := &tls.Config{InsecureSkipVerify: opts.Insecure}
+	if caPath := strings.TrimSpace(opts.CACertPath); caPath != "" {
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read mcp ca cert %q: %w", caPath, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("invalid mcp ca cert PEM %q", caPath)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	tr.TLSClientConfig = tlsCfg
+	hc.Transport = tr
+	return hc, nil
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
 // present a self-signed certificate can still be reached (issue #108).
-func New(ctx context.Context, server, url string, headers map[string]string, insecure bool) (*Client, error) {
-	cleanHeaders, err := normalizeHeaders(headers)
+func New(ctx context.Context, server, endpoint string, headers map[string]string, insecure bool) (*Client, error) {
+	return NewWithOptions(ctx, server, endpoint, ClientOptions{Headers: headers, Insecure: insecure})
+}
+
+// NewWithOptions connects to a remote Streamable HTTP MCP endpoint using opts.
+func NewWithOptions(ctx context.Context, server, endpoint string, opts ClientOptions) (*Client, error) {
+	cleanHeaders, err := normalizeHeaders(opts.Headers)
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	hc, err := buildHTTPClient(opts, 120*time.Second)
+	if err != nil {
+		return nil, err
 	}
 	c := &Client{
 		server:   server,
-		url:      url,
+		url:      endpoint,
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
@@ -122,13 +171,18 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 // announces a per-session POST /message endpoint, while JSON-RPC responses are
 // delivered asynchronously as SSE message events.
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
-	cleanHeaders, err := normalizeHeaders(headers)
+	return NewSSEWithOptions(ctx, server, sseURL, ClientOptions{Headers: headers, Insecure: insecure})
+}
+
+// NewSSEWithOptions connects to a legacy MCP SSE endpoint using opts.
+func NewSSEWithOptions(ctx context.Context, server, sseURL string, opts ClientOptions) (*Client, error) {
+	cleanHeaders, err := normalizeHeaders(opts.Headers)
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	hc, err := buildHTTPClient(opts, 0) // the SSE stream is intentionally long-lived.
+	if err != nil {
+		return nil, err
 	}
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)

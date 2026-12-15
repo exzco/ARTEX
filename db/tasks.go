@@ -49,7 +49,10 @@ type Task struct {
 	// 覆盖度、不自动累积 task_scope(source=auto)、不给 agent 开放 add_task_scope/
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
-	CoverageEnabled bool `json:"coverage_enabled"`
+	CoverageEnabled      bool    `json:"coverage_enabled"`
+	RateLimitQPS         float64 `json:"rate_limit_qps"`
+	RateLimitBurst       int     `json:"rate_limit_burst"`
+	RateLimitConcurrency int     `json:"rate_limit_concurrency"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -156,6 +159,10 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	// Per-task proxy rate-limit overrides (0 = inherit global defaults).
+	RateLimitQPS         float64
+	RateLimitBurst       int
+	RateLimitConcurrency int
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -223,12 +230,18 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled:      coverageEnabled,
+		RateLimitQPS:         opts.RateLimitQPS,
+		RateLimitBurst:       opts.RateLimitBurst,
+		RateLimitConcurrency: opts.RateLimitConcurrency,
+	}
+	if opts.RateLimitQPS < 0 || opts.RateLimitBurst < 0 || opts.RateLimitConcurrency < 0 {
+		return nil, errors.New("task rate limit fields must be non-negative")
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, rate_limit_qps, rate_limit_burst, rate_limit_concurrency)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, opts.RateLimitQPS, opts.RateLimitBurst, opts.RateLimitConcurrency).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -344,11 +357,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(rate_limit_qps,0), COALESCE(rate_limit_burst,0), COALESCE(rate_limit_concurrency,0)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.RateLimitQPS, &t.RateLimitBurst, &t.RateLimitConcurrency); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -428,6 +441,29 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 		return nil, err
 	}
 	return t, nil
+}
+
+// UpdateTaskRateLimit persists per-task proxy egress rate-limit overrides (0 = inherit global).
+func (d *DB) UpdateTaskRateLimit(id int64, qps float64, burst, concurrency int) (*Task, error) {
+	if qps < 0 || burst < 0 || concurrency < 0 {
+		return nil, errors.New("task rate limit fields must be non-negative")
+	}
+	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
+	rate_limit_qps = $2,
+	rate_limit_burst = $3,
+	rate_limit_concurrency = $4
+WHERE id=$1 AND deleted_at IS NULL
+RETURNING `+taskCols, id, qps, burst, concurrency))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := d.hydrateTaskContext(task); err != nil {
+		return nil, err
+	}
+	return task, nil
 }
 
 // SetPaused persists a task's paused flag.

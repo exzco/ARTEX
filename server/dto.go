@@ -57,10 +57,13 @@ type TaskDTO struct {
 	ActiveLLMProfileID *int64             `json:"active_llm_profile_id,omitempty"`
 	LLMFailoverState   string             `json:"llm_failover_state"`
 	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs      []string           `json:"source_task_ids"`
-	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
-	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	SourceTaskIDs        []string           `json:"source_task_ids"`
+	ArchiveBlockedBy     string             `json:"archive_blocked_by_task_id,omitempty"`
+	CompanyIDs           []int64            `json:"company_ids"`
+	CoverageEnabled      bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	RateLimitQPS         float64            `json:"rate_limit_qps"`
+	RateLimitBurst       int                `json:"rate_limit_burst"`
+	RateLimitConcurrency int                `json:"rate_limit_concurrency"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -131,9 +134,12 @@ func taskDTO(t *Task, status string) TaskDTO {
 		ActiveLLMProfileID: llmState.ActiveID,
 		LLMFailoverState:   llmState.FailoverState,
 		LLMFailoverReason:  llmState.FailoverReason,
-		SourceTaskIDs:      sourceIDs,
-		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
+		SourceTaskIDs:        sourceIDs,
+		CompanyIDs:           lifecycle.CompanyIDs,
+		CoverageEnabled:      t.CoverageEnabled,
+		RateLimitQPS:         lifecycle.RateLimitQPS,
+		RateLimitBurst:       lifecycle.RateLimitBurst,
+		RateLimitConcurrency: lifecycle.RateLimitConcurrency,
 	}
 }
 
@@ -147,28 +153,40 @@ func completedRFC(unix int64) string {
 
 // ---- TrafficExchange (frontend "TrafficExchange") ---- ts as RFC3339.
 type TrafficExchangeDTO struct {
-	ID          string `json:"id"`
-	TS          string `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
+	ID           string `json:"id"`
+	TS           string `json:"ts"`
+	Host         string `json:"host"`
+	Method       string `json:"method"`
+	URL          string `json:"url"`
+	Status       int    `json:"status"`
+	ContentType  string `json:"content_type"`
+	RespLen      int    `json:"resp_len"`
+	TaskID       string `json:"task_id,omitempty"`
+	IntentID     int64  `json:"intent_id,omitempty"`
+	AgentRole    string `json:"agent_role,omitempty"`
+	ConvID       int64  `json:"conv_id,omitempty"`
+	PolicyAction string `json:"policy_action,omitempty"`
+	Note         string `json:"note,omitempty"`
 }
 
 func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 	out := make([]TrafficExchangeDTO, 0, len(ex))
 	for _, e := range ex {
 		out = append(out, TrafficExchangeDTO{
-			ID:          e.ID,
-			TS:          rfc3339(time.Unix(e.TS, 0)),
-			Host:        e.Host,
-			Method:      e.Method,
-			URL:         e.URL,
-			Status:      e.Status,
-			ContentType: e.ContentType,
-			RespLen:     e.RespLen,
+			ID:           e.ID,
+			TS:           rfc3339(time.Unix(e.TS, 0)),
+			Host:         e.Host,
+			Method:       e.Method,
+			URL:          e.URL,
+			Status:       e.Status,
+			ContentType:  e.ContentType,
+			RespLen:      e.RespLen,
+			TaskID:       e.TaskID,
+			IntentID:     e.IntentID,
+			AgentRole:    e.AgentRole,
+			ConvID:       e.ConvID,
+			PolicyAction: e.PolicyAction,
+			Note:         e.Note,
 		})
 	}
 	return out

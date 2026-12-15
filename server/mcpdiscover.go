@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/norma/mcp"
@@ -20,25 +22,55 @@ type mcpClient interface {
 	Close() error
 }
 
-// connectMCP dials one MCP server per its transport. Callers must Close the client.
-func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
+// connectMCP dials one MCP server per its transport while routing outbound traffic
+// through the active recording proxy shim (when attached on ctx or via fallbackProxy).
+func connectMCP(ctx context.Context, m *db.MCPServer, fallbackProxy, fallbackCA string) (mcpClient, error) {
+	proxyURL, caCert, ok := agent.ProxyOverrideFrom(ctx)
+	if !ok {
+		proxyURL, caCert = fallbackProxy, fallbackCA
+	}
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio 传输缺少命令")
 		}
-		return mcp.NewStdioClient(ctx, m.Name, m.Command, jsonStrMap(m.Env), jsonStrSlice(m.Args)...)
+		env := jsonStrMap(m.Env)
+		if env == nil {
+			env = map[string]string{}
+		}
+		args := jsonStrSlice(m.Args)
+		if proxyURL != "" {
+			for _, kv := range agent.ProxyEnv(proxyURL, caCert) {
+				if k, v, found := strings.Cut(kv, "="); found {
+					env[k] = v
+				}
+			}
+			if m.Name == browserMCPName {
+				args = append(stripProxyArgs(args), "--proxy-server", proxyURL)
+			}
+		}
+		return mcp.NewStdioClient(ctx, m.Name, m.Command, env, args...)
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
 		// env map doubles as HTTP headers (e.g. Authorization).
-		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		return mcphttp.NewWithOptions(ctx, m.Name, m.URL, mcphttp.ClientOptions{
+			Headers:    jsonStrMap(m.Env),
+			Insecure:   m.Insecure,
+			ProxyURL:   proxyURL,
+			CACertPath: caCert,
+		})
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
 		}
-		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		return mcphttp.NewSSEWithOptions(ctx, m.Name, m.URL, mcphttp.ClientOptions{
+			Headers:    jsonStrMap(m.Env),
+			Insecure:   m.Insecure,
+			ProxyURL:   proxyURL,
+			CACertPath: caCert,
+		})
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)
 	}
@@ -47,7 +79,7 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
-	cl, err := connectMCP(ctx, m)
+	cl, err := connectMCP(ctx, m, s.m.ProxyAddr(), s.m.ProxyCACert())
 	if err != nil {
 		return err
 	}

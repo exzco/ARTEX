@@ -20,6 +20,10 @@ set -u
 
 cd "$(dirname "$0")" || exit 1
 
+if [ "${ARTEX_EGRESS_LOCKDOWN:-0}" = "1" ] && [ -x ./deploy/egress-lockdown.sh ]; then
+	./deploy/egress-lockdown.sh || exit 1
+fi
+
 BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] 找不到可执行文件 $BIN" >&2; exit 1; }
 

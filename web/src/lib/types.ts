@@ -39,6 +39,9 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  rate_limit_qps?: number; // 任务级代理限流 QPS 覆盖 (0 = 继承全局)
+  rate_limit_burst?: number; // 任务级突发令牌容量覆盖 (0 = 继承全局)
+  rate_limit_concurrency?: number; // 任务级最大并发覆盖 (0 = 继承全局)
 }
 
 export interface TaskCategory {
@@ -883,6 +886,41 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  task_id?: string;
+  intent_id?: number;
+  agent_role?: string;
+  conv_id?: number;
+  policy_action?: string;
+  note?: string;
+}
+
+export interface RateLimitConfig {
+  enabled: boolean;
+  default_qps: number;
+  default_burst: number;
+  max_concurrency: number;
+  queue_timeout_ms: number;
+  max_queue_depth: number;
+}
+
+export interface SIEMConfig {
+  enabled: boolean;
+  file_enabled: boolean;
+  file_path: string;
+  syslog_enabled: boolean;
+  syslog_network: "udp" | "tcp" | string;
+  syslog_addr: string;
+  syslog_tag: string;
+  webhook_enabled: boolean;
+  webhook_url: string;
+  webhook_timeout_ms: number;
+  webhook_headers?: Record<string, string>;
+}
+
+export interface SIEMStats {
+  sent: number;
+  failed: number;
+  dropped: number;
 }
 
 export interface TrafficResp {
@@ -947,6 +985,9 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  rate_limit?: RateLimitConfig; // 统一代理出口频率与并发限流默认值
+  siem?: SIEMConfig; // SIEM 实时审计外发配置
+  siem_stats?: SIEMStats; // SIEM 投递计数（sent / failed / dropped）
 }
 
 // ---- 漏洞 IM 推送 ----
@@ -1327,9 +1368,11 @@ export interface JudgeConfig {
   profile_id: number; // 0 = 跟随激活/默认配置
   prompt: string; // 判定提示词;GET 未设置时后端回填内置模板全文
   timeout_seconds: number; // 模型调用超时
-  fail_action: "allow" | "ask" | "deny"; // 模型出错/超时/不可解析时的回退
+  fail_action: "allow" | "ask" | "deny"; // 模型出错/超时/不可解析时的回退（默认 deny Fail-Closed）
   ask_timeout_seconds: number; // 模型判 ask 转人工后的审批等待超时
   ask_timeout_action: "allow" | "deny"; // 审批超时后的默认动作
+  mandatory_review: boolean; // 强制开启 Tier 2 小模型兜底审查（含 MCP/自定义工具，豁免 Tier 0 只读）
+  context_steps: number; // 注入给小模型的近 N 步脱敏工具调用轨迹
 }
 
 // JudgeUsage: 模型兜底审批(judge 通道)的累计 token 用量 + 近 N 天每日序列。

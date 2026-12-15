@@ -71,6 +71,11 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 	return "", ""
 }
 
+// TaskInfoFromContext returns the active task ID and agent label bound by WithTaskContext.
+func TaskInfoFromContext(ctx context.Context) (taskID, agentName string) {
+	return taskInfoFromCtx(ctx)
+}
+
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
 	return f
@@ -139,12 +144,60 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 }
 
 // defaultEnabledTools is the hard-coded set of tools that enter the intercept
-// rule system when no intercept_enabled_tools setting has been saved.
+// rule system when mandatory_review is off and no intercept_enabled_tools setting
+// has been saved.
 var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
 }
+
+// internalSafeTools defines Tier 0 tools (read-only local inspection and internal
+// platform graph/audit/traffic queries) exempt from guardrail interception and small-model
+// latency overhead when mandatory review is enabled. All external, exec, write, custom,
+// and MCP tools bypass this list and enter Tier 1 + Tier 2 evaluation.
+var internalSafeTools = map[string]bool{
+	"Read": true, "LS": true, "Glob": true, "Grep": true,
+	"SearchExtraTools": true, "TodoWrite": true, "Sleep": true,
+	"TaskList": true, "TaskOutput": true, "AskUserQuestion": true,
+	"Skill":                 true,
+	"graph_overview":        true,
+	"list_findings":         true,
+	"list_facts":            true,
+	"list_assets":           true,
+	"list_hypotheses":       true,
+	"list_intents":          true,
+	"list_constraints":      true,
+	"list_untested_assets":  true,
+	"get_worker_output":     true,
+	"get_task_node_detail":  true,
+	"get_task_worker_trace": true,
+	"get_finding_traffic":   true,
+	"get_finding_evidence":  true,
+	"traffic_search":        true,
+	"traffic_get":           true,
+	"traffic_blob":          true,
+	"add_task_scope":        true,
+	"add_fact":              true,
+	"add_hypothesis":        true,
+	"update_hypothesis":     true,
+	"prove_goal":            true,
+	"unprove_goal":          true,
+	"report_finding":        true,
+	"add_constraint":        true,
+	"upsert_asset":          true,
+	"bind_finding_traffic":  true,
+	"update_finding_report": true,
+	"add_intent":            true,
+	"set_goals":             true,
+	"add_hint":              true,
+	"steer_work":            true,
+	"kill_work":             true,
+}
+
+// IsInternalSafeTool reports whether name is a Tier 0 internal read-only/platform
+// tool exempt from guardrail evaluation under MandatoryReview.
+func IsInternalSafeTool(name string) bool { return internalSafeTools[name] }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
@@ -227,10 +280,14 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 	return i.cached, nil
 }
 
-// IsToolEnabled returns true if the named tool is in the intercept-enabled set
-// (i.e. it should enter the rule-matching path). Uses the same double-check lock
-// pattern as rules().
+// IsToolEnabled reports whether name should enter Tier 1 rule matching and Tier 2
+// small-model review. When MandatoryReview is enabled (enterprise default), every
+// non-Tier-0 tool (including Bash, WebFetch, web_search, Write/Edit, custom tools,
+// and MCP tools) is guarded; otherwise falls back to the configured allowlist.
 func (i *Interceptor) IsToolEnabled(name string) bool {
+	if i.judgeConfig().MandatoryReview {
+		return !IsInternalSafeTool(name)
+	}
 	i.mu.RLock()
 	if i.enabledTools != nil {
 		v := i.enabledTools[name]
@@ -308,14 +365,18 @@ const (
 	settingJudgeFailAction       = "llm_judge_fail_action"
 	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
 	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
+	settingJudgeMandatoryReview  = "llm_judge_mandatory_review"
+	settingJudgeContextSteps     = "llm_judge_context_steps"
 )
 
-// Judge default values.
+// Judge default values. FailAction defaults to "deny" (Fail-Closed security posture).
 const (
 	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	defaultJudgeFailAction       = "deny"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
+	defaultJudgeMandatoryReview  = true
+	defaultJudgeContextSteps     = 8
 )
 
 // JudgeConfig is the resolved LLM-fallback-judge configuration. Prompt is always
@@ -328,6 +389,8 @@ type JudgeConfig struct {
 	FailAction        string `json:"fail_action"` // allow|ask|deny
 	AskTimeoutSeconds int    `json:"ask_timeout_seconds"`
 	AskTimeoutAction  string `json:"ask_timeout_action"` // allow|deny
+	MandatoryReview   bool   `json:"mandatory_review"`
+	ContextSteps      int    `json:"context_steps"`
 }
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
@@ -341,6 +404,11 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		MandatoryReview:   i.db.GetBool(settingJudgeMandatoryReview, defaultJudgeMandatoryReview),
+		ContextSteps:      i.getSettingInt(settingJudgeContextSteps, defaultJudgeContextSteps),
+	}
+	if c.ContextSteps < 0 {
+		c.ContextSteps = 0
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
 	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
@@ -417,6 +485,16 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
 		return err
 	}
+	if err := i.db.SetBool(settingJudgeMandatoryReview, c.MandatoryReview); err != nil {
+		return err
+	}
+	steps := c.ContextSteps
+	if steps < 0 {
+		steps = 0
+	}
+	if err := i.db.SetSetting(settingJudgeContextSteps, strconv.Itoa(steps)); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -442,7 +520,7 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 		defer cancel()
 	}
 
-	input, contextErr := BuildReviewInput(cctx, tool, arguments)
+	input, contextErr := BuildReviewInputForJudge(cctx, tool, arguments, cfg.ContextSteps)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
 	var out Decision
 	var err error

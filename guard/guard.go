@@ -8,14 +8,19 @@
 package guard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // AuditEntry records one gated tool call.
@@ -34,6 +39,7 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	siem        atomic.Pointer[audit.Sink]
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -42,6 +48,15 @@ func New() *Guard { return newGuard(nil) }
 
 // NewWithInterceptor creates a Guard with user-configured intercept rules.
 func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
+
+// SetAuditSink attaches an asynchronous SIEM audit sink to record tool-guardrail
+// verdicts cleanly. Safe to call concurrently.
+func (g *Guard) SetAuditSink(s *audit.Sink) {
+	if g == nil {
+		return
+	}
+	g.siem.Store(s)
+}
 
 func newGuard(ic *intercept.Interceptor) *Guard {
 	g := &Guard{attrib: map[string]int{}, interceptor: ic}
@@ -54,45 +69,85 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
-func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
-	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
-	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
-	// applyIntercept below. Other tools record an empty command.
-	var cmd string
-	switch ev.ToolName {
+type executeExtraInput struct {
+	ToolName string          `json:"tool_name"`
+	Params   json.RawMessage `json:"params"`
+}
+
+func unwrapToolCall(toolName string, raw json.RawMessage) (evalTool string, evalInput []byte, cmdSummary string) {
+	evalTool = toolName
+	evalInput = raw
+	if toolName == actool.ExecuteExtraToolName {
+		var wrap executeExtraInput
+		if json.Unmarshal(raw, &wrap) == nil && strings.TrimSpace(wrap.ToolName) != "" {
+			evalTool = strings.TrimSpace(wrap.ToolName)
+			if len(bytes.TrimSpace(wrap.Params)) > 0 && string(bytes.TrimSpace(wrap.Params)) != "null" {
+				evalInput = wrap.Params
+			} else {
+				evalInput = []byte(`{}`)
+			}
+		}
+	}
+	switch evalTool {
 	case "Bash", "shell_open":
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Command
+		_ = json.Unmarshal(evalInput, &in)
+		cmdSummary = in.Command
 	case "shell_send":
 		var in struct {
 			Text string `json:"text"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Text
+		_ = json.Unmarshal(evalInput, &in)
+		cmdSummary = in.Text
+	case "WebFetch":
+		var in struct {
+			URL string `json:"url"`
+		}
+		_ = json.Unmarshal(evalInput, &in)
+		cmdSummary = in.URL
+	case "web_search":
+		var in struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(evalInput, &in)
+		cmdSummary = in.Query
+	default:
+		if len(evalInput) > 0 && evalTool != toolName {
+			s := string(bytes.TrimSpace(evalInput))
+			if len(s) > 200 {
+				s = s[:200] + "…"
+			}
+			cmdSummary = evalTool + " " + s
+		}
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	return evalTool, evalInput, cmdSummary
 }
 
-// applyIntercept evaluates user-configured intercept rules against the tool call.
-// Both rules and the fallback judge receive the complete tool input.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// Unwrap ExecuteExtraTool (deferred MCP / custom tools) so both audit logs and
+	// security guardrails evaluate the actual inner tool + params, while Trace
+	// correlation keeps the outer event coordinates.
+	evalTool, evalInput, cmd := unwrapToolCall(ev.ToolName, ev.Input)
+	g.record(evalTool, "allow", "", cmd)
+	return g.applyIntercept(ctx, ev.ToolName, ev.Input, evalTool, evalInput)
+}
+
+// applyIntercept evaluates Tier 0/1/2 intercept rules and the small-model judge.
+func (g *Guard) applyIntercept(ctx context.Context, rawTool string, rawInput []byte, evalTool string, evalInput []byte) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+	if !g.interceptor.IsToolEnabled(evalTool) {
 		return hook.Result{}
 	}
-	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
+	// Correlate against the outer SDK tool call event (e.g. ExecuteExtraTool or Bash).
+	ctx = intercept.WithCall(ctx, rawTool, rawInput)
+	dec, matched := g.interceptor.Match(evalTool, evalInput)
 	if !matched {
-		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
-		// or unwired, keep current behavior and allow.
-		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		// Tier 2: small-model guardrail evaluation when no static Tier 1 rule matched.
+		d, judged := g.interceptor.Judge(ctx, evalTool, evalInput)
 		if !judged {
 			return hook.Result{}
 		}
@@ -100,27 +155,56 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	}
 	switch dec.Action {
 	case "deny":
-		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, evalTool, evalInput, "denied")
+		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
+		return g.block(evalTool, systemBlockMessage(dec.Message), "")
 	case "allow":
-		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, evalTool, evalInput, "allowed")
+		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "allowed")
 		return hook.Result{}
 	case "ask":
-		// If the worker context is already cancelled (task stopped / killed), block
-		// immediately without creating a pending record — avoids orphaned DB entries
-		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+			g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
+			return g.block(evalTool, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
+		if !g.interceptor.HandleAsk(ctx, convID, dec, evalTool, evalInput) {
+			g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
+			return g.block(evalTool, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
 		}
+		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "allowed")
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+func (g *Guard) emitGuardSIEM(ctx context.Context, evalTool, rawTool string, dec intercept.Decision, outcome string) {
+	s := g.siem.Load()
+	if s == nil {
+		return
+	}
+	taskID, agentLabel := intercept.TaskInfoFromContext(ctx)
+	payload := map[string]any{
+		"tool":           evalTool,
+		"action":         dec.Action,
+		"outcome":        outcome,
+		"reason":         dec.Message,
+		"rule_name":      dec.RuleName,
+		"rule_id":        dec.RuleID,
+		"model_fallback": dec.ModelFallback,
+		"profile_id":     dec.ProfileID,
+	}
+	if rawTool != "" && rawTool != evalTool {
+		payload["wrapped_tool"] = rawTool
+	}
+	s.Emit(audit.Event{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		EventType: "tool_guard",
+		TaskID:    taskID,
+		AgentRole: agentLabel,
+		ConvID:    intercept.ConvIDFromContext(ctx),
+		Payload:   payload,
+	})
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance
@@ -142,15 +226,27 @@ func systemBlockMessage(reason string) string {
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
+func isPlatformGuardOutput(b []byte) bool {
+	return bytes.Contains(b, []byte("【ARTEX 平台限流】")) ||
+		bytes.Contains(b, []byte("【ARTEX 平台管控")) ||
+		bytes.Contains(b, []byte("X-Artex-Guard: ratelimit"))
+}
+
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
-// of giving up at a WAF.
+// of giving up at a WAF, while never blaming the target for ARTEX platform
+// rate limits or safety-guard blocks.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if ev.ToolName != "Bash" {
+	if ev.ToolName != "Bash" && ev.ToolName != "WebFetch" {
 		return hook.Result{}
 	}
 	class := "ok"
 	switch {
+	case isPlatformGuardOutput(ev.Result):
+		// Platform rate limit / governance block is not target WAF/blocking.
+		if ev.IsError {
+			class = "error"
+		}
 	case reBlocked.Match(ev.Result):
 		class = "blocked"
 	case ev.IsError:

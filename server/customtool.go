@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -366,6 +367,10 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
+	if len(sessionEnv) == 0 {
+		proxyAddr, caCert := s.resolveToolProxy(ctx)
+		sessionEnv = agent.ProxyEnv(proxyAddr, caCert)
+	}
 	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
@@ -442,7 +447,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	if tr := s.httpProxyTransport(ctx, spec); tr != nil {
 		client.Transport = tr
 	}
 	resp, err := client.Do(req)
@@ -456,16 +461,35 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
+func (s *Server) resolveToolProxy(ctx context.Context) (string, string) {
+	if addr, ca, ok := agent.ProxyOverrideFrom(ctx); ok && strings.TrimSpace(addr) != "" {
+		return normalizeProxyScheme(addr), ca
+	}
+	if s != nil && s.m != nil {
+		if addr := s.m.ProxyAddr(); strings.TrimSpace(addr) != "" {
+			return normalizeProxyScheme(addr), s.m.ProxyCACert()
+		}
+	}
+	return "", ""
+}
+
+func normalizeProxyScheme(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.Contains(addr, "://") {
+		return addr
+	}
+	return "http://" + addr
+}
+
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// (direct). When unified recording proxy is active (via per-run shim or manager),
+// HTTP custom tools always route through it + trust its CA so no traffic bypasses capture.
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
-			caFile = s.m.ProxyCACert()
-		}
+	if recProxy, recCA := s.resolveToolProxy(ctx); recProxy != "" {
+		proxyStr = recProxy
+		caFile = recCA
 	}
 	if proxyStr == "" {
 		return nil
@@ -477,7 +501,10 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
-			pool := x509.NewCertPool()
+			pool, perr := x509.SystemCertPool()
+			if perr != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
 			if pool.AppendCertsFromPEM(pem) {
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
 			}

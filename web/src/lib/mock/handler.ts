@@ -2221,6 +2221,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
+  if (path === "/settings/siem/test") return { ok: true };
+  if (path.startsWith("/tasks/") && path.endsWith("/rate-limit") && m === "PATCH") {
+    const id = path.split("/")[2];
+    const existing = D.tasks.find((item) => item.id === id) ?? D.tasks[0];
+    return {
+      ...existing,
+      rate_limit_qps: Number(b.rate_limit_qps ?? 0),
+      rate_limit_burst: Number(b.rate_limit_burst ?? 0),
+      rate_limit_concurrency: Number(b.rate_limit_concurrency ?? 0),
+    };
+  }
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
     return { reply: "（demo）我已把该建议注入为一条高优意图，work agent 会尽快执行。", mode: "hint" };
@@ -2459,9 +2470,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       profile_id: 0,
       prompt: "",
       timeout_seconds: 15,
-      fail_action: "allow",
+      fail_action: "deny",
       ask_timeout_seconds: 300,
       ask_timeout_action: "deny",
+      mandatory_review: true,
+      context_steps: 8,
     };
   if (path === "/intercept/judge" && m === "PUT") return { ok: true };
   if (path === "/intercept/judge/usage" && m === "GET")

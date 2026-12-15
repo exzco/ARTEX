@@ -64,3 +64,36 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
 }
+
+// updateTaskRateLimit updates per-task egress rate-limit overrides and reloads
+// the proxy limiter live (0 disables an override field so it inherits global).
+func (s *Server) updateTaskRateLimit(w http.ResponseWriter, r *http.Request) {
+	taskID := r.PathValue("id")
+	if _, ok := s.m.Task(taskID); !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	var req struct {
+		RateLimitQPS         float64 `json:"rate_limit_qps"`
+		RateLimitBurst       int     `json:"rate_limit_burst"`
+		RateLimitConcurrency int     `json:"rate_limit_concurrency"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.RateLimitQPS < 0 || req.RateLimitBurst < 0 || req.RateLimitConcurrency < 0 {
+		writeErr(w, http.StatusBadRequest, "限流参数不能为负数")
+		return
+	}
+	task, err := s.m.UpdateTaskRateLimit(taskID, req.RateLimitQPS, req.RateLimitBurst, req.RateLimitConcurrency)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if task == nil {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
+}

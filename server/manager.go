@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/audit"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
@@ -58,6 +60,9 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	RateLimitQPS         float64                `json:"rate_limit_qps"`
+	RateLimitBurst       int                    `json:"rate_limit_burst"`
+	RateLimitConcurrency int                    `json:"rate_limit_concurrency"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -88,10 +93,13 @@ type taskLifecycleState struct {
 	CompletedAt   int64
 	FirstRunAt    int64
 	DeadlineAt    int64
-	SourceTaskIDs []int64
-	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
+	SourceTaskIDs        []int64
+	CompanyIDs           []int64
+	CategoryID           *int64
+	CategoryName         string
+	RateLimitQPS         float64
+	RateLimitBurst       int
+	RateLimitConcurrency int
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -116,9 +124,12 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		FirstRunAt:    t.FirstRunAt,
 		DeadlineAt:    t.DeadlineAt,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
+		CompanyIDs:           append([]int64(nil), t.CompanyIDs...),
+		CategoryID:           cloneInt64Ptr(t.CategoryID),
+		CategoryName:         t.CategoryName,
+		RateLimitQPS:         t.RateLimitQPS,
+		RateLimitBurst:       t.RateLimitBurst,
+		RateLimitConcurrency: t.RateLimitConcurrency,
 	}
 }
 
@@ -143,6 +154,9 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.RateLimitQPS = state.RateLimitQPS
+	t.RateLimitBurst = state.RateLimitBurst
+	t.RateLimitConcurrency = state.RateLimitConcurrency
 	t.lifecycleMu.Unlock()
 }
 
@@ -245,6 +259,9 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	siem        *audit.Sink
+	enrichShim  *traffic.Shim
+	rateLimit   traffic.RateLimitConfig
 }
 
 // Settings keys the UI toggles at runtime.
@@ -259,7 +276,9 @@ const (
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
-	settingGlobalProxy = "global_proxy"
+	settingGlobalProxy     = "global_proxy"
+	settingRateLimitConfig = "rate_limit_config"
+	settingSIEMConfig      = "siem_config"
 	settingWorkers     = "workers"
 	settingLLMRecord   = "llm_record"
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
@@ -407,9 +426,25 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}()
 		}
 	}
-	// Asset auto-completion engine (§5): HTTP probes routed through the recording
-	// proxy (via m.ProxyAddr, which honors the traffic-capture toggle).
-	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
+	// Load persisted audit SIEM forwarding config and proxy rate-limit defaults.
+	siemCfg := loadSIEMSetting(pg)
+	m.siem = audit.NewSink(siemCfg)
+	rlCfg := loadRateLimitSetting(pg)
+	m.rateLimit = rlCfg
+	if m.traffic != nil {
+		m.traffic.SetAuditSink(m.siem)
+		m.traffic.SetRateLimitConfig(rlCfg)
+		// Mandatory always-on capture whenever the proxy is initialized.
+		m.trafficOn = true
+		_ = pg.SetBool(settingTrafficCapture, true)
+		if shim, serr := m.traffic.StartShim(traffic.Attribution{AgentRole: "enrich"}); serr == nil {
+			m.enrichShim = shim
+		} else {
+			log.Printf("[traffic] enrich shim 启动失败，回退全局捕获代理: %v", serr)
+		}
+	} else {
+		m.trafficOn = false
+	}
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
 	// Load persisted web-search config (default: off, ddgs).
@@ -428,9 +463,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	// Global egress proxy (default: direct). When capture is on, feed it to the
-	// MITM as its upstream so recorded traffic exits through it; when capture is
-	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
+	// Global egress proxy (default: direct). Always applied to MITM upstream so
+	// every agent/tool target request exits uniformly through the recording proxy.
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
 		m.globalProxy = strings.TrimSpace(v)
 	}
@@ -439,36 +473,173 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
-	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
+	m.enrich = enrich.New(m.assets, m.enrichProxyAddr, 4)
+	// Reconcile the seeded browser MCP with the mandatory capture proxy + CA.
 	m.syncBrowserMCPProxy()
 	return m, nil
 }
 
-// TrafficEnabled reports whether traffic capture is on (default off). When off,
-// no proxy/traffic tools/prompt are injected into agents (nothing is recorded).
+// TrafficEnabled reports whether traffic capture is active. When the recording
+// proxy is running, capture is mandatory and always-on for security auditing.
 func (m *Manager) TrafficEnabled() bool {
+	if m == nil {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.trafficOn
+	return m.traffic != nil && m.trafficOn
 }
 
-// SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must
-// rebuild the agents (applyLLM) afterwards so the new proxy/tools/prompt take hold.
+// SetTrafficEnabled preserves the legacy settings endpoint contract while
+// enforcing mandatory always-on traffic capture whenever the recording proxy is initialized.
 func (m *Manager) SetTrafficEnabled(on bool) error {
+	if m.traffic != nil {
+		on = true
+	}
 	if err := m.pg.SetBool(settingTrafficCapture, on); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	m.trafficOn = on
 	m.mu.Unlock()
-	// Inject (on) or strip (off) the recording proxy + CA on the browser MCP so
-	// Playwright routes through the MITM. Must run after the flag flip above, since
-	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
-	// which re-spawns the MCP with the new args/env.
 	m.syncBrowserMCPProxy()
 	return nil
+}
+
+func loadRateLimitSetting(pg *pgdb.DB) traffic.RateLimitConfig {
+	cfg := traffic.DefaultRateLimitConfig()
+	if pg == nil {
+		return cfg
+	}
+	raw, ok, err := pg.GetSetting(settingRateLimitConfig)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	var parsed traffic.RateLimitConfig
+	if json.Unmarshal([]byte(raw), &parsed) == nil {
+		return parsed
+	}
+	return cfg
+}
+
+func loadSIEMSetting(pg *pgdb.DB) audit.SIEMConfig {
+	var cfg audit.SIEMConfig
+	if pg == nil {
+		return cfg
+	}
+	raw, ok, err := pg.GetSetting(settingSIEMConfig)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	var parsed audit.SIEMConfig
+	if json.Unmarshal([]byte(raw), &parsed) == nil {
+		return parsed
+	}
+	return cfg
+}
+
+// RateLimitConfig returns the global default proxy rate-limit configuration.
+func (m *Manager) RateLimitConfig() traffic.RateLimitConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.rateLimit
+}
+
+// SetRateLimitConfig validates, persists, and live-reloads proxy rate-limiting defaults.
+func (m *Manager) SetRateLimitConfig(cfg traffic.RateLimitConfig) error {
+	if cfg.DefaultQPS < 0 || cfg.DefaultBurst < 0 || cfg.MaxConcurrency < 0 || cfg.QueueTimeoutMs < 0 || cfg.MaxQueueDepth < 0 {
+		return errors.New("限流参数不能为负数")
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingRateLimitConfig, string(raw)); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.rateLimit = cfg
+	m.mu.Unlock()
+	if m.traffic != nil {
+		m.traffic.SetRateLimitConfig(cfg)
+	}
+	return nil
+}
+
+// SIEMSink returns the process-wide asynchronous SIEM audit sink (may be nil in unit tests).
+func (m *Manager) SIEMSink() *audit.Sink {
+	if m == nil {
+		return nil
+	}
+	return m.siem
+}
+
+// SIEMConfig returns the active SIEM audit forwarding configuration.
+func (m *Manager) SIEMConfig() audit.SIEMConfig {
+	if m == nil || m.siem == nil {
+		return audit.SIEMConfig{}
+	}
+	return m.siem.Config()
+}
+
+// SetSIEMConfig validates, persists, and live-reloads the SIEM audit forwarding sink.
+func (m *Manager) SetSIEMConfig(cfg audit.SIEMConfig) error {
+	if err := audit.ValidateConfig(cfg); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingSIEMConfig, string(raw)); err != nil {
+		return err
+	}
+	if m.siem != nil {
+		m.siem.UpdateConfig(cfg)
+	}
+	return nil
+}
+
+// TestSIEM delivers one synthetic event synchronously through cfg (or the active config when nil).
+func (m *Manager) TestSIEM(ctx context.Context, cfg *audit.SIEMConfig) error {
+	if m == nil || m.siem == nil {
+		return errors.New("SIEM 审计转发器未初始化")
+	}
+	target := m.SIEMConfig()
+	if cfg != nil {
+		target = *cfg
+	}
+	return m.siem.Test(ctx, target)
+}
+
+func (m *Manager) enrichProxyAddr() string {
+	if m.enrichShim != nil {
+		return m.enrichShim.Addr()
+	}
+	return m.ProxyAddr()
+}
+
+// AllocRunProxy launches a per-run attributed traffic shim pointing into the
+// recording MITM proxy. Falls back to ProxyAddr/ProxyCACert when traffic capture
+// is unavailable in isolated unit tests.
+func (m *Manager) AllocRunProxy(attr agent.ProxyAttribution) (addr, caCert string, cleanup func()) {
+	if m == nil || m.traffic == nil || !m.TrafficEnabled() {
+		return m.ProxyAddr(), m.ProxyCACert(), func() {}
+	}
+	ta := traffic.Attribution{
+		IntentID:  attr.IntentID,
+		AgentRole: attr.AgentRole,
+		ConvID:    attr.ConvID,
+	}
+	if attr.TaskID > 0 {
+		ta.TaskID = strconv.FormatInt(attr.TaskID, 10)
+	}
+	shim, err := m.traffic.StartShim(ta)
+	if err != nil {
+		log.Printf("[traffic] 分配代理归因通道失败，回退全局入口: %v", err)
+		return m.ProxyAddr(), m.ProxyCACert(), func() {}
+	}
+	return shim.Addr(), m.ProxyCACert(), func() { _ = shim.Close() }
 }
 
 // LLMRecordEnabled reports whether LLM request/response recording is on
@@ -803,8 +974,17 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.enrich != nil {
+		m.enrich.Close()
+	}
+	if m.enrichShim != nil {
+		_ = m.enrichShim.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
+	}
+	if m.siem != nil {
+		m.siem.Close()
 	}
 	return m.pg.Close()
 }
@@ -844,10 +1024,56 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		CoverageEnabled:      pt.CoverageEnabled,
+		RateLimitQPS:         pt.RateLimitQPS,
+		RateLimitBurst:       pt.RateLimitBurst,
+		RateLimitConcurrency: pt.RateLimitConcurrency,
+		FirstRunAt:           unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
+}
+
+func (m *Manager) syncTaskRateLimit(t *Task) {
+	if m == nil || m.traffic == nil || t == nil {
+		return
+	}
+	s := t.lifecycleSnapshot()
+	if s.RateLimitQPS <= 0 && s.RateLimitBurst <= 0 && s.RateLimitConcurrency <= 0 {
+		m.traffic.SetTaskRateLimit(t.ID, nil)
+		return
+	}
+	m.traffic.SetTaskRateLimit(t.ID, &traffic.TaskRateLimit{
+		QPS:            s.RateLimitQPS,
+		Burst:          s.RateLimitBurst,
+		MaxConcurrency: s.RateLimitConcurrency,
+	})
+}
+
+// UpdateTaskRateLimit updates per-task proxy egress rate limits and applies them live.
+func (m *Manager) UpdateTaskRateLimit(taskID string, qps float64, burst, concurrency int) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, nil
+	}
+	updated, err := m.pg.UpdateTaskRateLimit(id, qps, burst, concurrency)
+	if err != nil || updated == nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task == nil {
+		return nil, nil
+	}
+	task.updateLifecycle(func(state *taskLifecycleState) {
+		state.RateLimitQPS = updated.RateLimitQPS
+		state.RateLimitBurst = updated.RateLimitBurst
+		state.RateLimitConcurrency = updated.RateLimitConcurrency
+	})
+	m.syncTaskRateLimit(task)
+	return task, nil
 }
 
 // UpdateTaskMetadata changes list-only task metadata without interrupting any
@@ -898,6 +1124,8 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t.Guard.SetAuditSink(m.siem)
+	m.syncTaskRateLimit(t)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1097,6 +1325,8 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t.Guard.SetAuditSink(m.siem)
+		m.syncTaskRateLimit(t)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

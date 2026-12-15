@@ -200,9 +200,11 @@ const defaultJudge = (): JudgeConfig => ({
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
-  fail_action: "allow",
+  fail_action: "deny",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
+  mandatory_review: true,
+  context_steps: 8,
 });
 
 function JudgeCard() {
@@ -235,12 +237,12 @@ function JudgeCard() {
   }, []);
 
   React.useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   // 开启后(含初次加载把开关读为 true 时)拉取审批用量统计。
   React.useEffect(() => {
-    if (cfg.enabled) loadUsage();
+    if (cfg.enabled) void loadUsage();
   }, [cfg.enabled, loadUsage]);
 
   function patch(p: Partial<JudgeConfig>) {
@@ -362,6 +364,31 @@ function JudgeCard() {
             <CardContent className="space-y-5 p-4">
               <div className="space-y-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">判定模型与策略</p>
+                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2">
+                  <div>
+                    <p className="text-xs font-medium">全外部/写/MCP/自定义工具强制纳管</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      自动豁免 Tier 0 只读/平台内省工具，其余工具全量过静态规则与小模型（Fail-Closed）
+                    </p>
+                  </div>
+                  <Switch
+                    checked={cfg.mandatory_review}
+                    disabled={loading}
+                    onCheckedChange={(v) => patch({ mandatory_review: v })}
+                  />
+                </div>
+                <Field label="注入近 N 步脱敏工具调用轨迹（0=仅当前调用）">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={24}
+                    value={cfg.context_steps}
+                    onChange={(e) => {
+                      const n = parseInt(e.target.value, 10);
+                      if (!Number.isNaN(n) && n >= 0) patch({ context_steps: Math.min(24, n) });
+                    }}
+                  />
+                </Field>
                 <Field label="审批模型">
                   <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -390,9 +417,9 @@ function JudgeCard() {
                   <Select value={cfg.fail_action} onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="allow">放行</SelectItem>
+                      <SelectItem value="deny">拦截（默认 Fail-Closed）</SelectItem>
                       <SelectItem value="ask">转人工审批</SelectItem>
-                      <SelectItem value="deny">拦截</SelectItem>
+                      <SelectItem value="allow">放行</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>
@@ -479,7 +506,7 @@ export default function InterceptPage() {
     }
   }, []);
 
-  React.useEffect(() => { load(); loadScope(); }, [load, loadScope]);
+  React.useEffect(() => { void load(); void loadScope(); }, [load, loadScope]);
 
   React.useEffect(() => {
     if (form.match_type !== "regex" || !form.pattern) { setRegexErr(""); setRegexWarn(false); return; }
@@ -533,7 +560,7 @@ export default function InterceptPage() {
         toast.success("规则已创建");
       }
       setOpen(false);
-      load();
+      await load();
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -545,7 +572,7 @@ export default function InterceptPage() {
     try {
       await api.deleteInterceptRule(id);
       toast.success("规则已删除");
-      load();
+      await load();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -554,7 +581,7 @@ export default function InterceptPage() {
   async function handleToggle(rule: InterceptRule) {
     try {
       await api.toggleInterceptRule(rule.id, !rule.enabled);
-      load();
+      await load();
     } catch (e) {
       toast.error((e as Error).message);
     }

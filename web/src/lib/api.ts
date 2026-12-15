@@ -71,9 +71,11 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  RateLimitConfig,
   SessionTokenUsage,
   Settings,
   Severity,
+  SIEMConfig,
   SkillCall,
   SkillItem,
   SSProject,
@@ -260,6 +262,9 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    rateLimitQps?: number;
+    rateLimitBurst?: number;
+    rateLimitConcurrency?: number;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -274,7 +279,14 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      rate_limit_qps: input.rateLimitQps ?? 0,
+      rate_limit_burst: input.rateLimitBurst ?? 0,
+      rate_limit_concurrency: input.rateLimitConcurrency ?? 0,
     }),
+  updateTaskRateLimit: (
+    id: string,
+    input: { rate_limit_qps: number; rate_limit_burst: number; rate_limit_concurrency: number },
+  ) => patch<Task>(`/tasks/${id}/rate-limit`, input),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
@@ -783,6 +795,9 @@ export const api = {
       body?: string;
       path?: string;
       status?: string;
+      taskId?: string;
+      agentRole?: string;
+      policyAction?: string;
       respMin?: string;
       respMax?: string;
       sort?: string;
@@ -797,6 +812,11 @@ export const api = {
         (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
         (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
         (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
+        (opts.taskId ? `&task_id=${encodeURIComponent(opts.taskId)}` : "") +
+        (opts.agentRole && opts.agentRole !== "all" ? `&agent_role=${encodeURIComponent(opts.agentRole)}` : "") +
+        (opts.policyAction && opts.policyAction !== "all"
+          ? `&policy_action=${encodeURIComponent(opts.policyAction)}`
+          : "") +
         (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
         (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
@@ -812,7 +832,8 @@ export const api = {
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  setSettings: (patch: Partial<Settings> & { rate_limit?: RateLimitConfig; siem?: SIEMConfig }) =>
+    put<Settings>(`/settings`, patch),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -820,6 +841,7 @@ export const api = {
     brave_search_api_key?: string;
     tavily_search_api_key?: string;
   }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>(`/settings/web-search/test`, patch),
+  testSIEM: (cfg?: SIEMConfig) => post<{ ok: boolean; error?: string }>(`/settings/siem/test`, cfg ?? {}),
 
   // ---- 漏洞 IM 推送 ----
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，

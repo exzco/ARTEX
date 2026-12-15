@@ -105,3 +105,30 @@ func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
 		t.Fatalf("Call() = %q, %v", got, err)
 	}
 }
+
+func TestStreamableHTTPUsesProxyOption(t *testing.T) {
+	var proxySawHost string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxySawHost = r.Host
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rpcResponse{
+			JSONRPC: "2.0",
+			ID:      1,
+			Result:  json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}`),
+		})
+	}))
+	defer proxy.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := NewWithOptions(ctx, "remote", "http://mcp-target.invalid:9999/mcp", ClientOptions{
+		ProxyURL: proxy.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if proxySawHost != "mcp-target.invalid:9999" {
+		t.Fatalf("expected request routed via ProxyURL with Host=mcp-target.invalid:9999, got %q", proxySawHost)
+	}
+}

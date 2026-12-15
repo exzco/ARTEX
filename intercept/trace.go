@@ -212,3 +212,64 @@ func bounded(s string, limit int) (string, bool) {
 	}
 	return s[:end], true
 }
+
+const recentArgsLimit = 240
+
+// recentToolCalls extracts at most limit prior sanitized tool calls from Trace.
+// It excludes the currently executing call, all assistant prose, and all tool
+// response text so untrusted target responses cannot inject instructions.
+func recentToolCalls(ctx context.Context, limit int) []RecentToolCall {
+	if ctx == nil || limit <= 0 {
+		return nil
+	}
+	t, _ := ctx.Value(traceKey{}).(*Trace)
+	if t == nil {
+		return nil
+	}
+	currentID := ""
+	if cur, ok := ctx.Value(callKey{}).(db.InterceptAudit); ok {
+		currentID = cur.ToolUseID
+	}
+
+	t.mu.Lock()
+	entries := append([]db.InterceptContextEntry(nil), t.entries...)
+	t.mu.Unlock()
+
+	results := make(map[string]string)
+	for _, e := range entries {
+		if e.Kind == "tool_result" && e.ToolUseID != "" {
+			if e.IsError {
+				results[e.ToolUseID] = "failed"
+			} else {
+				results[e.ToolUseID] = "succeeded"
+			}
+		}
+	}
+
+	var calls []RecentToolCall
+	for _, e := range entries {
+		if e.Kind != "tool_use" {
+			continue
+		}
+		if currentID != "" && e.ToolUseID == currentID {
+			continue
+		}
+		args, cut := bounded(e.Text, recentArgsLimit)
+		if cut {
+			args += "…"
+		}
+		status := results[e.ToolUseID]
+		if status == "" {
+			status = "running"
+		}
+		calls = append(calls, RecentToolCall{
+			Tool:        e.Tool,
+			ArgsPreview: args,
+			Status:      status,
+		})
+	}
+	if len(calls) > limit {
+		calls = calls[len(calls)-limit:]
+	}
+	return calls
+}
