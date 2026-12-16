@@ -89,6 +89,7 @@ func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
 	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
 	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
 	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	mux.HandleFunc("POST /api/exploration/findings/{id}/poc-curl", s.generateFindingPoCCurl)
 }
 
 func evidenceError(w http.ResponseWriter, err error) {

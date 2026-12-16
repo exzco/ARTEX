@@ -54,3 +54,16 @@ func TestMarkdownRendersFiveStructuredSections(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatPoCMarkdownSplitsStepsWithoutLookaheadPanic(t *testing.T) {
+	got := formatPoCMarkdown("POST /vulnerabilities/exec/ ip=127.0.0.1;id；Response: www-data; 2) GET /next?x=1")
+	for _, want := range []string{
+		"1. POST /vulnerabilities/exec/ ip=127.0.0.1;id",
+		"2. Response: www-data",
+		"3. 2) GET /next?x=1",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("unexpected PoC markdown %q:\n%s", want, got)
+		}
+	}
+}

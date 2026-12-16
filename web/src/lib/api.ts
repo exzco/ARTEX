@@ -614,6 +614,11 @@ export const api = {
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { traffic_refs },
     ),
+  generateFindingPoCCurl: (id: string, refresh = false, contextTask?: string) =>
+    post<import("./types").FindingPoCCurl>(
+      `/exploration/findings/${id}/poc-curl${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      { refresh },
+    ),
   editFindingTraffic: (
     id: string,
     bindingId: string,

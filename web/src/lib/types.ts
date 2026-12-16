@@ -491,6 +491,19 @@ export interface FindingAsset {
   label: string;
 }
 
+export interface FindingPoCCurlStep {
+  curl: string;
+  note?: string;
+  expected?: string;
+}
+
+export interface FindingPoCCurl {
+  steps: FindingPoCCurlStep[];
+  model?: string;
+  generated_at?: string;
+  cached?: boolean;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -505,6 +518,7 @@ export interface Finding {
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
+  poc_curl?: FindingPoCCurl; // AI 推理生成并缓存的可复现 cURL 步骤
   intent_id?: string;
   param_id?: string;
   task_id?: string;

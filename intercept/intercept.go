@@ -369,8 +369,10 @@ const (
 	settingJudgeContextSteps     = "llm_judge_context_steps"
 )
 
-// Judge default values. FailAction defaults to "deny" (Fail-Closed security posture).
+// Judge default values. Enabled and MandatoryReview default to true, and
+// FailAction defaults to "deny" (Fail-Closed security posture).
 const (
+	defaultJudgeEnabled          = true
 	defaultJudgeTimeoutSecs      = 15
 	defaultJudgeFailAction       = "deny"
 	defaultJudgeAskTimeoutSecs   = 300
@@ -398,7 +400,7 @@ type JudgeConfig struct {
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
+		Enabled:           i.db.GetBool(settingJudgeEnabled, defaultJudgeEnabled),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),

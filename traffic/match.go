@@ -319,10 +319,7 @@ func (t *Traffic) MatchForFinding(ctx context.Context, q FindingMatchQuery) ([]M
 		if !ok {
 			continue
 		}
-		bodySearch := strings.ToLower(m.ReqBody + "\n" + m.RespBody)
-		if dec, err := url.QueryUnescape(bodySearch); err == nil {
-			bodySearch = bodySearch + "\n" + dec
-		}
+		bodySearch := buildBodySearchText(m.ReqBody, m.RespBody)
 		extra := 0
 		for _, tok := range payloadTokens {
 			if strings.Contains(bodySearch, tok) {
@@ -371,6 +368,65 @@ func (t *Traffic) MatchForFinding(ctx context.Context, q FindingMatchQuery) ([]M
 		}
 	}
 	return out, nil
+}
+
+// buildBodySearchText normalizes request and response bodies separately so a
+// literal '%' (such as "100%") in an HTML response never aborts URL-decoding of
+// form-encoded parameters in the request body.
+func buildBodySearchText(reqBody, respBody string) string {
+	var parts []string
+	for _, raw := range []string{reqBody, respBody} {
+		low := strings.ToLower(raw)
+		if low == "" {
+			continue
+		}
+		parts = append(parts, low)
+		if dec := looseQueryUnescape(low); dec != "" && dec != low {
+			parts = append(parts, dec)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func looseQueryUnescape(s string) string {
+	if dec, err := url.QueryUnescape(s); err == nil {
+		return dec
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '+':
+			out.WriteByte(' ')
+		case '%':
+			if i+2 < len(s) {
+				if hi, ok1 := hexVal(s[i+1]); ok1 {
+					if lo, ok2 := hexVal(s[i+2]); ok2 {
+						out.WriteByte(hi<<4 | lo)
+						i += 2
+						continue
+					}
+				}
+			}
+			out.WriteByte('%')
+		default:
+			out.WriteByte(s[i])
+		}
+	}
+	return out.String()
+}
+
+func hexVal(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func dedupStrings(in []string) []string {

@@ -334,8 +334,9 @@ type FindingDTO struct {
 	Severity  string `json:"severity"`       // critical | high | medium | low
 	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	Evidence  string              `json:"evidence"`
+	Report    string              `json:"report,omitempty"`   // 详细报告(Markdown);仅详情接口返回,列表为空
+	PoCCurl   *db.FindingPoCCurl  `json:"poc_curl,omitempty"` // AI 推理并缓存的可复现 cURL 步骤;仅详情接口返回
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -473,6 +474,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Summary:   f.Summary,
 		Evidence:  f.Evidence,
 		Report:    f.Report,
+		PoCCurl:   f.PoCCurl,
 		TS:        rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)

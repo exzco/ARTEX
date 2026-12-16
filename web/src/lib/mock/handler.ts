@@ -2002,6 +2002,23 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       queued: false,
     };
   }
+  if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "poc-curl" && m === "POST") {
+    const findingID = seg[2];
+    const finding = mockFindings.find((item) => item.id === findingID || item.finding_id === findingID);
+    if (!finding) throw new Error("漏洞不存在");
+    return {
+      steps: [
+        {
+          curl: `curl -i '${finding.assets?.[0]?.label?.replace(/^(?:GET|POST)\s+/i, "") || "http://example.com/"}'`,
+          note: "Mock 模式演示：基于漏洞上下文生成的 cURL 复现命令",
+          expected: finding.summary.slice(0, 80),
+        },
+      ],
+      model: "mock-llm",
+      generated_at: new Date().toISOString(),
+      cached: false,
+    };
+  }
   // 关联流量证据:列表 / 绑定 / 编辑 / 解绑 / 排序 / 单条报文详情(demo 内存态)。
   // seg = ["exploration","findings",<id>,"traffic", ...]
   if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "traffic") {
@@ -2466,7 +2483,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/tool-config") return { enabled_tools: ["bash"] };
   if (path === "/intercept/judge" && m === "GET")
     return {
-      enabled: false,
+      enabled: true,
       profile_id: 0,
       prompt: "",
       timeout_seconds: 15,

@@ -90,4 +90,19 @@ VALUES(?,?,?,NULL,?,?,NULL)`,
 	if !strings.Contains(execMatches[0].RespBody, "uid=33(www-data)") {
 		t.Fatalf("expected resp body preview, got %q", execMatches[0].RespBody)
 	}
+
+	// 4. Literal '%' in HTML response must not break URL-decoding of encoded POST request body.
+	seed("ex-exec-pct", 14, "POST", "http://dvwa/vulnerabilities/exec/",
+		"POST /vulnerabilities/exec/ HTTP/1.1\nHost: dvwa\n", "ip=127.0.0.1%3Bwhoami&Submit=Submit",
+		"HTTP/1.1 200 OK\nContent-Type: text/html\n", `<div style="width:100%">out</div>`, 200)
+	pctMatches, err := tr.MatchForFinding(ctx, FindingMatchQuery{
+		TaskID:    "4",
+		IntentID:  14,
+		AssetURLs: []string{"http://dvwa/vulnerabilities/exec/"},
+		Evidence:  "POST /vulnerabilities/exec/ body: ip=127.0.0.1%3Bwhoami&Submit=Submit",
+		Limit:     3,
+	})
+	if err != nil || len(pctMatches) == 0 || pctMatches[0].ID != "ex-exec-pct" {
+		t.Fatalf("expected ex-exec-pct top match even with literal %% in response, got %+v (err=%v)", pctMatches, err)
+	}
 }

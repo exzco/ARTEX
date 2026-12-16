@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -72,7 +74,56 @@ func parseFinding(n *db.Node) findingView {
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 
-var reSemiStepSplit = regexp.MustCompile(`；\s*|;\s+(?=(?:id=|page=|cmd=|ip=|GET\s+|POST\s+|PUT\s+|DELETE\s+|PATCH\s+|UNION\s+|Cookie:|Response|[0-9]+[).]\s*))`)
+var reStepPrefix = regexp.MustCompile(`^(?:id=|page=|cmd=|ip=|(?:GET|POST|PUT|DELETE|PATCH|UNION)\s+|Cookie:|Response|[0-9]+[).]\s*)`)
+
+// splitPoCSteps splits a single PoC line on fullwidth semicolons ("；") or on
+// "; " when followed by a recognized request/step prefix.
+func splitPoCSteps(line string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(line); {
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if r == '；' {
+			if p := strings.TrimSpace(line[start:i]); p != "" {
+				parts = append(parts, p)
+			}
+			j := i + size
+			for j < len(line) {
+				nr, ns := utf8.DecodeRuneInString(line[j:])
+				if !unicode.IsSpace(nr) {
+					break
+				}
+				j += ns
+			}
+			start = j
+			i = j
+			continue
+		}
+		if r == ';' {
+			j := i + size
+			for j < len(line) {
+				nr, ns := utf8.DecodeRuneInString(line[j:])
+				if !unicode.IsSpace(nr) {
+					break
+				}
+				j += ns
+			}
+			if j > i+size && reStepPrefix.MatchString(line[j:]) {
+				if p := strings.TrimSpace(line[start:i]); p != "" {
+					parts = append(parts, p)
+				}
+				start = j
+				i = j
+				continue
+			}
+		}
+		i += size
+	}
+	if p := strings.TrimSpace(line[start:]); p != "" {
+		parts = append(parts, p)
+	}
+	return parts
+}
 
 func formatPoCMarkdown(poc string) string {
 	poc = strings.TrimSpace(poc)
@@ -86,13 +137,7 @@ func formatPoCMarkdown(poc string) string {
 		if line == "" {
 			continue
 		}
-		parts := reSemiStepSplit.Split(line, -1)
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if p != "" {
-				steps = append(steps, p)
-			}
-		}
+		steps = append(steps, splitPoCSteps(line)...)
 	}
 	if len(steps) <= 1 {
 		return fencedBlock("", poc)

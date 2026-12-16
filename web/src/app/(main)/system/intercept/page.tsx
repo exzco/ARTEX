@@ -196,7 +196,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 const FOLLOW_ACTIVE = "0"; // profile_id 0 = 跟随激活/默认配置
 
 const defaultJudge = (): JudgeConfig => ({
-  enabled: false,
+  enabled: true,
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
@@ -214,7 +214,7 @@ function JudgeCard() {
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
 
-  // 审批用量统计:失败不打断配置页,仅在开启时拉取。
+  // 审批用量统计:失败不打断配置页。
   const loadUsage = React.useCallback(async () => {
     try {
       setUsage(await api.interceptJudgeUsage(30));
@@ -238,12 +238,8 @@ function JudgeCard() {
 
   React.useEffect(() => {
     void load();
-  }, [load]);
-
-  // 开启后(含初次加载把开关读为 true 时)拉取审批用量统计。
-  React.useEffect(() => {
-    if (cfg.enabled) void loadUsage();
-  }, [cfg.enabled, loadUsage]);
+    void loadUsage();
+  }, [load, loadUsage]);
 
   function patch(p: Partial<JudgeConfig>) {
     setCfg((c) => ({ ...c, ...p }));
@@ -279,29 +275,19 @@ function JudgeCard() {
 
   return (
     <div className="space-y-4">
-      {/* 启用开关 —— 独立高亮条 */}
-      <div
-        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
-          cfg.enabled ? "border-violet-400/50 bg-violet-50/40 dark:bg-violet-950/20" : "bg-muted/40"
-        }`}
-      >
-        <div className="flex items-center gap-2.5">
-          <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
-          <div>
-            <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              在<span className="font-medium text-foreground">拦截范围</span>内、且<span className="font-medium text-foreground">没有任何拦截规则命中</span>的命令，才由模型做语义判断（放行 / 转人工 / 拦截）
-            </p>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="text-xs text-muted-foreground">{cfg.enabled ? "已启用" : "未启用"}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+      {/* 模型兜底审批说明（开关已移至任务的拦截审批界面，此处仅保留模型与提示词配置） */}
+      <div className="flex items-center gap-2.5 rounded-lg border border-violet-400/50 bg-violet-50/40 px-4 py-3 dark:bg-violet-950/20">
+        <BotIcon className="h-5 w-5 shrink-0 text-violet-600" />
+        <div>
+          <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
+          <p className="text-xs text-muted-foreground mt-0.5">
+            在<span className="font-medium text-foreground">拦截范围</span>内、且<span className="font-medium text-foreground">没有任何拦截规则命中</span>的命令，默认交由模型做语义判断（放行 / 转人工 / 拦截）
+          </p>
         </div>
       </div>
 
       {/* 审批 Token 用量统计(全局累计,独立于各模型配置) */}
-      {cfg.enabled && usage && (
+      {usage && (
         <Card>
           <CardContent className="p-4">
             <div className="mb-3 flex items-center justify-between">
@@ -334,8 +320,7 @@ function JudgeCard() {
         </Card>
       )}
 
-      {cfg.enabled && (
-        <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid gap-4 lg:grid-cols-5">
           {/* 左:提示词编辑器(直接展开,主区域) */}
           <Card className="lg:col-span-3">
             <CardContent className="flex h-full flex-col gap-2 p-4">
@@ -453,7 +438,6 @@ function JudgeCard() {
             </CardContent>
           </Card>
         </div>
-      )}
 
       <div className="flex justify-end">
         <Button size="sm" onClick={save} disabled={saving || loading}>
