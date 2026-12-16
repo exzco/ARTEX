@@ -504,6 +504,13 @@ export interface FindingPoCCurl {
   cached?: boolean;
 }
 
+export interface FindingAIReport {
+  report: string;
+  model?: string;
+  generated_at?: string;
+  cached?: boolean;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;

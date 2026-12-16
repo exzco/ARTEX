@@ -693,6 +693,23 @@ func (d *DB) SaveFindingPoCCurl(id int64, v *FindingPoCCurl) error {
 	return err
 }
 
+// SaveFindingAIReport persists an AI-generated detailed analysis report on a finding
+// and marks its report evidence version aligned with the current evidence version.
+func (d *DB) SaveFindingAIReport(id int64, report string) error {
+	if d == nil || id <= 0 {
+		return ErrFindingNotFound
+	}
+	res, err := d.Exec(`UPDATE findings SET report = $2, report_evidence_version = evidence_version WHERE id = $1`, id, report)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrFindingNotFound
+	}
+	return err
+}
+
 // FindingSourceIntentID returns the intent node ID that yielded finding nodeID
 // (via exploration_edges rel='yields'), or 0 if unavailable.
 func (d *DB) FindingSourceIntentID(nodeID *int64) int64 {

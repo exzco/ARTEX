@@ -20,7 +20,6 @@ import {
   ServerIcon,
   ShieldAlertIcon,
   SparklesIcon,
-  TerminalIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -37,12 +36,11 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { buildCurlFromPacket, convertStepsToCurl } from "@/lib/poc-curl";
+import { buildCurlFromPacket } from "@/lib/poc-curl";
 import { statusMeta } from "@/lib/status";
 import type {
   AutoMatchedTraffic,
   Finding,
-  FindingPoCCurl,
   FindingTrafficBinding,
   FindingTrafficDetail,
   Severity,
@@ -55,6 +53,13 @@ const SEVERITY_RANK: Record<string, number> = {
   high: 1,
   medium: 2,
   low: 3,
+};
+
+const SEVERITY_ACCENT: Record<string, string> = {
+  critical: "border-l-rose-500",
+  high: "border-l-orange-500",
+  medium: "border-l-amber-500",
+  low: "border-l-sky-500",
 };
 
 const ROLE_LABELS: Record<TrafficEvidenceRole, string> = {
@@ -89,138 +94,79 @@ function formatPacket(head: string | undefined, body: string): string {
   return body;
 }
 
-interface PocStep {
-  action: string;
-  result?: string;
+function conciseSummaryText(raw: string): string {
+  let s = raw.trim();
+  if (!s) return "";
+  // 剔除括号中冗余的测时/状态/参数细节，突出核心问题与影响范围
+  s = s
+    .replace(/[（(][^）)]*(?:实测|耗时|security=|HTTP\s*\d{3}|需\s*\d+\s*级)[^）)]*[）)]/g, "")
+    .replace(/\s*->\s*"[^"]*"/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const sentences = s
+    .split(/(?<=[。；;])/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (sentences.length > 0) {
+    let picked = sentences[0];
+    if (picked.length < 48 && sentences.length > 1 && picked.length + sentences[1].length <= 120) {
+      picked = `${picked}${sentences[1]}`;
+    }
+    return picked;
+  }
+  return s.length > 120 ? `${s.slice(0, 118)}…` : s;
 }
 
-interface ParsedPoc {
-  preconditions: string[];
-  steps: PocStep[];
-  notes: string[];
-  rawText: string;
-}
-
-function splitActionAndResult(line: string): PocStep {
-  const arrowMatch = /\s*(?:->|→)\s*/.exec(line);
-  if (!arrowMatch || arrowMatch.index === undefined) {
-    return { action: line };
-  }
-  const idx = arrowMatch.index;
-  const action = line.slice(0, idx).trim();
-  const result = line.slice(idx + arrowMatch[0].length).trim();
-  if (!action) return { action: result };
-  return result ? { action, result } : { action };
-}
-
-function parsePocEvidence(raw: string): ParsedPoc {
-  let text = raw.trim();
-  const preconditions: string[] = [];
-  const notes: string[] = [];
-
-  if (text.startsWith("{")) {
-    try {
-      const obj = JSON.parse(text) as { by?: string; poc?: string };
-      if (typeof obj.poc === "string" && obj.poc.trim()) {
-        if (typeof obj.by === "string" && obj.by.trim()) {
-          preconditions.push(`验证方式：${obj.by.trim()}`);
-        }
-        text = obj.poc.trim();
-      }
-    } catch {
-      // Keep original text when evidence is plain prose/command output.
-    }
-  }
-
-  const lines = text.replaceAll("\r\n", "\n").split("\n");
-  const groupedLines: string[] = [];
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    if (/^(Cookie:|前置|前提|环境[:：])/i.test(trimmed)) {
-      preconditions.push(trimmed);
-      continue;
-    }
-    if (/^(本地留存|产物|说明|备注)[:：]/.test(trimmed)) {
-      notes.push(trimmed);
-      continue;
-    }
-    // Continuation lines under numbered steps (e.g. indented GET/payload lines under "1) ...")
-    if (/^\s+/.test(rawLine) && groupedLines.length > 0 && !/^[0-9]+[).]\s*/.test(trimmed)) {
-      groupedLines[groupedLines.length - 1] = `${groupedLines[groupedLines.length - 1]}\n${trimmed}`;
-      continue;
-    }
-    // Response lines paired with the preceding request line
-    if (/^(Response|响应|返回)\b/i.test(trimmed) && groupedLines.length > 0) {
-      groupedLines[groupedLines.length - 1] = `${groupedLines[groupedLines.length - 1]} -> ${trimmed}`;
-      continue;
-    }
-    groupedLines.push(trimmed);
-  }
-
-  const semiSplitRe =
-    /；\s*|;\s+(?=(?:[a-zA-Z_][a-zA-Z0-9_]{0,20}=|GET\s+|POST\s+|PUT\s+|DELETE\s+|PATCH\s+|UNION\s+|Cookie:|Response|[0-9]+[).]\s*))/;
-
-  const steps: PocStep[] = [];
-  for (const block of groupedLines) {
-    // If block has internal newlines (numbered section with sub-lines), keep as a cohesive step.
-    if (block.includes("\n")) {
-      const cleaned = block.replace(/^[0-9]+[).]\s*/, "").trim();
-      steps.push(splitActionAndResult(cleaned));
-      continue;
-    }
-    for (const part of block.split(semiSplitRe)) {
-      const cleanPart = part.trim().replace(/^[0-9]+[).]\s*/, "");
-      if (cleanPart) {
-        steps.push(splitActionAndResult(cleanPart));
-      }
-    }
-  }
-
-  return { preconditions, steps, notes, rawText: text };
-}
-
-function collectAssetAddresses(
+function collectCleanAssetLines(
   finding: Finding,
   bindings: FindingTrafficBinding[],
   autoMatched: AutoMatchedTraffic[],
-): { key: string; kind: string; value: string }[] {
-  const seen = new Set<string>();
-  const out: { key: string; kind: string; value: string }[] = [];
+): string[] {
+  const rootSet = new Set<string>();
+  const apiSet = new Set<string>();
+  const fallbackSet = new Set<string>();
 
-  for (const a of finding.assets ?? []) {
-    const label = a.label.trim();
-    if (!label) continue;
-    const normalized = label.replace(/^[A-Z]+\s+/, "");
-    seen.add(label);
-    seen.add(normalized);
-    out.push({ key: `asset-${a.id}`, kind: a.type, value: label });
+  const pushCandidate = (rawInput: string) => {
+    const cleaned = rawInput.trim().replace(/^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/i, "");
+    if (!cleaned) return;
+    if (/^https?:\/\//i.test(cleaned)) {
+      try {
+        const u = new URL(cleaned);
+        rootSet.add(u.origin);
+        if (u.pathname && u.pathname !== "/") {
+          apiSet.add(JSON.stringify({ origin: u.origin, path: u.pathname }));
+        }
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    if (cleaned.startsWith("/")) {
+      const pathOnly = cleaned.split("?")[0];
+      if (pathOnly && pathOnly !== "/") {
+        apiSet.add(JSON.stringify({ origin: "", path: pathOnly }));
+      }
+      return;
+    }
+    fallbackSet.add(cleaned);
+  };
+
+  for (const a of finding.assets ?? []) pushCandidate(a.label);
+  for (const b of bindings) pushCandidate(b.snapshot.url);
+  for (const m of autoMatched) pushCandidate(m.url);
+
+  const origins = rootSet.size > 0 ? [...rootSet] : [...fallbackSet];
+  const apis: string[] = [];
+  const seenApi = new Set<string>();
+  for (const serialized of apiSet) {
+    const { origin, path } = JSON.parse(serialized) as { origin: string; path: string };
+    const line = !origin || rootSet.has(origin) ? path : `${origin}${path}`;
+    if (!seenApi.has(line)) {
+      seenApi.add(line);
+      apis.push(line);
+    }
   }
-
-  for (const b of bindings) {
-    const rawUrl = b.snapshot.url.trim();
-    if (!rawUrl || seen.has(rawUrl)) continue;
-    seen.add(rawUrl);
-    out.push({
-      key: `traffic-${b.id}`,
-      kind: b.snapshot.method ? `${b.snapshot.method} URL` : "URL",
-      value: rawUrl,
-    });
-  }
-
-  for (const m of autoMatched) {
-    const rawUrl = m.url.trim();
-    if (!rawUrl || seen.has(rawUrl)) continue;
-    seen.add(rawUrl);
-    out.push({
-      key: `auto-${m.traffic_id}`,
-      kind: m.method ? `${m.method} URL` : "URL",
-      value: rawUrl,
-    });
-  }
-
-  return out;
+  return [...origins, ...apis];
 }
 
 function SectionLabel({
@@ -229,18 +175,18 @@ function SectionLabel({
   title,
   extra,
 }: {
-  step: string;
+  step?: string;
   icon: React.ReactNode;
   title: string;
   extra?: React.ReactNode;
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex items-center gap-2 font-semibold text-foreground text-xs tracking-wide">
-        <span className="inline-flex size-5 items-center justify-center rounded-full bg-primary/10 font-mono text-[11px] text-primary">
-          {step}
-        </span>
-        <span className="text-muted-foreground">{icon}</span>
+      <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-foreground/90">
+        {step && (
+          <span className="font-mono text-[11px] font-medium text-muted-foreground">{step.padStart(2, "0")}</span>
+        )}
+        <span className="text-primary/80">{icon}</span>
         <span>{title}</span>
       </div>
       {extra}
@@ -276,7 +222,7 @@ function TrafficPacketPanel({
   onLoadMore,
   onDownload,
 }: {
-  step: string;
+  step?: string;
   title: string;
   icon: React.ReactNode;
   head?: string;
@@ -364,10 +310,8 @@ function FindingReportCard({
   const [packetError, setPacketError] = React.useState<string>("");
   const [loadingMore, setLoadingMore] = React.useState(false);
   const [bindingBusy, setBindingBusy] = React.useState(false);
-  const [showRawPoc, setShowRawPoc] = React.useState(false);
   const [showMarkdownReport, setShowMarkdownReport] = React.useState(false);
-  const [aiPocCurl, setAiPocCurl] = React.useState<FindingPoCCurl | null>(finding.poc_curl ?? null);
-  const [aiGenerating, setAiGenerating] = React.useState(false);
+  const [aiReportGenerating, setAiReportGenerating] = React.useState(false);
   const [reloadToken, setReloadToken] = React.useState(0);
 
   // 展开卡片时懒加载详细 Markdown 报告与绑定/自动匹配的抓包流量。
@@ -382,9 +326,6 @@ function FindingReportCard({
         if (!active) return;
         if (fullFinding?.report) {
           setDetailedReport(fullFinding.report);
-        }
-        if (fullFinding?.poc_curl?.steps?.length) {
-          setAiPocCurl(fullFinding.poc_curl);
         }
         const boundList = trafficResp?.bindings ?? [];
         const matchedList = trafficResp?.auto_matched ?? [];
@@ -487,61 +428,30 @@ function FindingReportCard({
     }
   }
 
-  async function generateAiPocCurl(refresh: boolean) {
+  async function generateAiReport(refresh: boolean) {
     if (!fid) return;
-    setAiGenerating(true);
+    setAiReportGenerating(true);
     try {
-      const res = await api.generateFindingPoCCurl(fid, refresh, contextTask);
-      setAiPocCurl(res);
-      setShowRawPoc(false);
-      toast.success(res.cached ? "已读取已缓存的 AI 推理 cURL" : "AI 已生成可复现 cURL 指令");
+      const res = await api.generateFindingAIReport(fid, refresh, contextTask);
+      setDetailedReport(res.report);
+      setShowMarkdownReport(true);
+      toast.success(res.cached ? "已读取已保存的详细分析报告" : "AI 已生成详细分析报告");
     } catch (e) {
-      toast.error((e as Error).message || "AI 推理生成失败");
+      toast.error((e as Error).message || "AI 生成分析报告失败");
     } finally {
-      setAiGenerating(false);
+      setAiReportGenerating(false);
     }
   }
 
   const title = findingTitle(finding);
-  const assets = collectAssetAddresses(finding, bindings, autoMatched);
-  const parsedPoc = React.useMemo(() => parsePocEvidence(finding.evidence), [finding.evidence]);
+  const conciseSummary = React.useMemo(() => conciseSummaryText(finding.summary), [finding.summary]);
+  const assetLines = React.useMemo(
+    () => collectCleanAssetLines(finding, bindings, autoMatched),
+    [finding, bindings, autoMatched],
+  );
   const activeBinding = isUsingBound ? (bindings.find((b) => b.id === selectedId) ?? null) : null;
   const activeDetail = isUsingBound && selectedId ? packetCache[selectedId] : undefined;
   const activeAuto = !isUsingBound ? (autoMatched.find((m) => m.traffic_id === selectedId) ?? autoMatched[0] ?? null) : null;
-  const ruleCurlSteps = React.useMemo(
-    () =>
-      convertStepsToCurl(parsedPoc.steps, {
-        preconditions: parsedPoc.preconditions,
-        assetUrls: assets.map((a) => a.value),
-        trafficMethod: activeDetail?.binding.snapshot.method ?? activeAuto?.method,
-        trafficUrl: activeDetail?.binding.snapshot.url ?? activeAuto?.url,
-        trafficReqHead: activeDetail?.binding.snapshot.req_head ?? activeAuto?.req_head,
-        trafficReqBody: activeDetail?.request.content ?? activeAuto?.req_body,
-      }),
-    [parsedPoc, assets, activeDetail, activeAuto],
-  );
-  const usingAiSteps = Boolean(aiPocCurl?.steps?.length);
-  const displaySteps = React.useMemo(() => {
-    if (aiPocCurl?.steps?.length) {
-      return aiPocCurl.steps.map((s, index) => ({
-        index,
-        curl: s.curl,
-        converted: true,
-        sourceAction: parsedPoc.steps[index]?.action ?? "",
-        result: s.expected || parsedPoc.steps[index]?.result,
-        note: s.note,
-      }));
-    }
-    return ruleCurlSteps;
-  }, [aiPocCurl, parsedPoc.steps, ruleCurlSteps]);
-  const allCurlScript = React.useMemo(
-    () =>
-      displaySteps
-        .filter((s) => s.converted)
-        .map((s) => s.curl)
-        .join("\n"),
-    [displaySteps],
-  );
 
   let trafficBlock: React.ReactNode;
   if (trafficLoading && bindings.length === 0 && autoMatched.length === 0) {
@@ -566,7 +476,7 @@ function FindingReportCard({
     trafficBlock = (
       <div className="grid gap-6 xl:grid-cols-2">
         <div className="flex flex-col gap-2 xl:border-r xl:border-border/60 xl:pr-6">
-          <SectionLabel step="4" icon={<SendIcon className="size-3.5" />} title="真实请求" />
+          <SectionLabel icon={<SendIcon className="size-3.5" />} title="真实请求" />
           <div className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs text-muted-foreground">
             <span>暂未匹配到关联抓包请求（可能为非 HTTP 漏洞或未捕获该请求）</span>
             {detailHref && (
@@ -577,7 +487,7 @@ function FindingReportCard({
           </div>
         </div>
         <div className="flex flex-col gap-2">
-          <SectionLabel step="5" icon={<ServerIcon className="size-3.5" />} title="响应" />
+          <SectionLabel icon={<ServerIcon className="size-3.5" />} title="响应" />
           <div className="py-3 text-xs text-muted-foreground">暂无对应的抓包响应报文</div>
         </div>
       </div>
@@ -585,31 +495,43 @@ function FindingReportCard({
   } else if (isUsingBound) {
     trafficBlock = (
       <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-muted-foreground">关联证据：</span>
-          {bindings.map((b, idx) => {
-            const selected = b.id === selectedId;
-            return (
-              <button
-                key={b.id}
-                type="button"
-                onClick={() => setSelectedId(b.id)}
-                className={cn(
-                  "inline-flex max-w-full items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors",
-                  selected
-                    ? "bg-primary/12 font-medium text-foreground ring-1 ring-primary/40"
-                    : "bg-muted/50 text-muted-foreground hover:bg-muted",
-                )}
-              >
-                <span className="font-mono text-[11px] opacity-80">
-                  #{idx + 1} {ROLE_LABELS[b.role] ?? b.role}
-                </span>
-                <span className="font-mono">{b.snapshot.method}</span>
-                <span className="max-w-[16rem] truncate font-mono">{b.snapshot.url}</span>
-                <span className="font-mono text-[11px] opacity-80">{b.snapshot.status}</span>
-              </button>
-            );
-          })}
+        <div className="flex flex-col gap-2">
+          <SectionLabel
+            step="4"
+            icon={<SendIcon className="size-3.5" />}
+            title="关联证据"
+            extra={<span className="text-[11px] text-muted-foreground">共 {bindings.length} 条正式证据</span>}
+          />
+          <div className="flex flex-col gap-1.5">
+            {bindings.map((b, idx) => {
+              const selected = b.id === selectedId;
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => setSelectedId(b.id)}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                    selected
+                      ? "border-primary/45 bg-primary/8 font-medium text-foreground"
+                      : "border-border/50 bg-muted/25 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                  )}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      #{idx + 1}
+                    </span>
+                    <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px]">
+                      {ROLE_LABELS[b.role] ?? b.role}
+                    </Badge>
+                    <span className="shrink-0 font-mono font-semibold text-[11px]">{b.snapshot.method}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono">{b.snapshot.url}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] opacity-85">HTTP {b.snapshot.status}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
         {activeBinding?.note && <p className="text-xs text-muted-foreground">证据说明：{activeBinding.note}</p>}
         {packetError && (
@@ -627,7 +549,6 @@ function FindingReportCard({
           <div className="grid gap-6 xl:grid-cols-2">
             <div className="min-w-0 xl:border-r xl:border-border/60 xl:pr-6">
               <TrafficPacketPanel
-                step="4"
                 title="真实请求"
                 icon={<SendIcon className="size-3.5" />}
                 head={activeDetail.binding.snapshot.req_head}
@@ -658,7 +579,6 @@ function FindingReportCard({
             </div>
             <div className="min-w-0">
               <TrafficPacketPanel
-                step="5"
                 title="响应"
                 icon={<ServerIcon className="size-3.5" />}
                 head={activeDetail.binding.snapshot.resp_head}
@@ -683,11 +603,32 @@ function FindingReportCard({
   } else if (activeAuto) {
     trafficBlock = (
       <div className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge variant="secondary" className="gap-1 text-[11px]">
-              <SparklesIcon className="size-3" /> 自动匹配抓包
-            </Badge>
+        <div className="flex flex-col gap-2">
+          <SectionLabel
+            step="4"
+            icon={<SendIcon className="size-3.5" />}
+            title="关联证据"
+            extra={
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="secondary" className="gap-1 text-[11px]">
+                  <SparklesIcon className="size-3" /> 自动匹配抓包 {autoMatched.length} 条
+                </Badge>
+                {fid && !finding.inherited && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={bindingBusy}
+                    onClick={() => void pinAutoMatched(activeAuto)}
+                  >
+                    <BookmarkCheckIcon className="size-3" />
+                    {bindingBusy ? "固定中…" : "固定为正式证据"}
+                  </Button>
+                )}
+              </div>
+            }
+          />
+          <div className="flex flex-col gap-1.5">
             {autoMatched.map((m, idx) => {
               const selected = m.traffic_id === activeAuto.traffic_id;
               return (
@@ -696,32 +637,22 @@ function FindingReportCard({
                   type="button"
                   onClick={() => setSelectedId(m.traffic_id)}
                   className={cn(
-                    "inline-flex max-w-full items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors",
+                    "flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
                     selected
-                      ? "bg-primary/12 font-medium text-foreground ring-1 ring-primary/40"
-                      : "bg-muted/50 text-muted-foreground hover:bg-muted",
+                      ? "border-primary/45 bg-primary/8 font-medium text-foreground"
+                      : "border-border/50 bg-muted/25 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
                   )}
                 >
-                  <span className="font-mono text-[11px] opacity-80">#{idx + 1}</span>
-                  <span className="font-mono">{m.method}</span>
-                  <span className="max-w-[16rem] truncate font-mono">{m.url}</span>
-                  <span className="font-mono text-[11px] opacity-80">{m.status}</span>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">#{idx + 1}</span>
+                    <span className="shrink-0 font-mono font-semibold text-[11px]">{m.method}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono">{m.url}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-[11px] opacity-85">HTTP {m.status}</span>
                 </button>
               );
             })}
           </div>
-          {fid && !finding.inherited && (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={bindingBusy}
-              onClick={() => void pinAutoMatched(activeAuto)}
-            >
-              <BookmarkCheckIcon className="size-3" />
-              {bindingBusy ? "固定中…" : "固定为正式证据"}
-            </Button>
-          )}
         </div>
         {activeAuto.match_reason && (
           <p className="text-xs text-muted-foreground">匹配依据：{activeAuto.match_reason}</p>
@@ -729,7 +660,6 @@ function FindingReportCard({
         <div className="grid gap-6 xl:grid-cols-2">
           <div className="min-w-0 xl:border-r xl:border-border/60 xl:pr-6">
             <TrafficPacketPanel
-              step="4"
               title="真实请求"
               icon={<SendIcon className="size-3.5" />}
               head={activeAuto.req_head}
@@ -753,7 +683,6 @@ function FindingReportCard({
           </div>
           <div className="min-w-0">
             <TrafficPacketPanel
-              step="5"
               title="响应"
               icon={<ServerIcon className="size-3.5" />}
               head={activeAuto.resp_head}
@@ -776,19 +705,26 @@ function FindingReportCard({
       : `流量证据 ${finding.traffic_count ?? 0} 条`;
 
   return (
-    <Card className="overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-muted/25 px-5 py-3">
+    <Card
+      className={cn(
+        "overflow-hidden rounded-xl border border-border/75 bg-card shadow-xs border-l-4 transition-shadow hover:shadow-sm",
+        SEVERITY_ACCENT[finding.severity] ?? "border-l-border",
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 bg-muted/20 px-6 py-3.5">
         <button type="button" onClick={onToggle} className="flex min-w-0 flex-1 items-center gap-2.5 text-left">
           {open ? (
             <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
           ) : (
             <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
           )}
-          <span className="font-mono text-xs text-muted-foreground">#{index + 1}</span>
+          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] font-semibold text-muted-foreground">
+            #{String(index + 1).padStart(2, "0")}
+          </span>
           <StatusBadge domain="severity" value={finding.severity} dot />
-          <span className="truncate font-semibold text-sm">{title}</span>
+          <span className="truncate font-semibold text-[15px] text-foreground">{title}</span>
           {finding.vulnclass && finding.vulnclass !== finding.name && (
-            <Badge variant="secondary" className="hidden font-mono text-[11px] sm:inline-flex">
+            <Badge variant="outline" className="hidden font-mono text-[11px] text-muted-foreground sm:inline-flex">
               {finding.vulnclass}
             </Badge>
           )}
@@ -815,64 +751,48 @@ function FindingReportCard({
       </div>
 
       {open && (
-        <CardContent className="divide-y divide-border/70 p-0">
-          {/* 1. 漏洞名称（纵向全宽展示） */}
-          <div className="flex flex-col gap-2.5 px-5 py-4">
+        <CardContent className="divide-y divide-border/60 p-0">
+          {/* 01. 漏洞描述 */}
+          <div className="flex flex-col gap-2.5 px-6 py-4">
             <SectionLabel
               step="1"
               icon={<ShieldAlertIcon className="size-3.5" />}
-              title="漏洞名称"
+              title="漏洞描述"
               extra={
                 <span className="text-[11px] text-muted-foreground">
                   发现于 {new Date(finding.ts).toLocaleString("zh-CN")}
                 </span>
               }
             />
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-sm text-foreground">{title}</span>
-              <StatusBadge domain="severity" value={finding.severity} dot />
-              <StatusBadge domain="finding" value={finding.status} dot />
-              {finding.vulnclass && (
-                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                  {finding.vulnclass}
-                </code>
-              )}
-            </div>
-            {finding.summary && (
-              <p className="rounded-md bg-muted/30 px-3.5 py-2.5 whitespace-pre-wrap text-xs leading-relaxed text-foreground/85">
-                {finding.summary}
+            {conciseSummary ? (
+              <p className="border-l-2 border-primary/40 pl-3 text-[13px] leading-relaxed text-foreground/90">
+                {conciseSummary}
               </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">暂无漏洞描述</p>
             )}
           </div>
 
-          {/* 2. 资产地址（纵向全宽展示） */}
-          <div className="flex flex-col gap-2.5 px-5 py-4">
+          {/* 02. 资产地址（竖列排放，URL 在上，API 直接列于下方，无框区分） */}
+          <div className="flex flex-col gap-2 px-6 py-4">
             <SectionLabel
               step="2"
               icon={<GlobeIcon className="size-3.5" />}
               title="资产地址"
-              extra={<span className="text-[11px] text-muted-foreground">共 {assets.length} 项</span>}
+              extra={<span className="text-[11px] text-muted-foreground">共 {assetLines.length} 项</span>}
             />
-            {assets.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
-                {assets.map((item) => (
-                  <div
-                    key={item.key}
-                    className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/50 bg-muted/40 px-2.5 py-1 text-xs"
-                  >
-                    <span className="rounded bg-background px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                      {item.kind}
-                    </span>
-                    <code className="max-w-[36rem] truncate font-mono" title={item.value}>
-                      {item.value}
-                    </code>
+            {assetLines.length > 0 ? (
+              <div className="flex flex-col gap-1">
+                {assetLines.map((line) => (
+                  <div key={line} className="group flex items-center gap-2 py-0.5">
+                    <code className="min-w-0 break-all font-mono text-xs text-foreground/90">{line}</code>
                     <CopyButton
-                      text={item.value}
+                      text={line}
                       label=""
                       size="icon-xs"
                       successMessage="已复制资产地址"
                       variant="ghost"
-                      className="size-5"
+                      className="size-5 shrink-0 opacity-0 transition-opacity group-hover:opacity-100"
                     />
                   </div>
                 ))}
@@ -882,165 +802,76 @@ function FindingReportCard({
             )}
           </div>
 
-          {/* 3. PoC 验证（可复现 cURL 指令） */}
-          <div className="flex flex-col gap-3 px-5 py-4">
+          {/* 03. 详细分析报告（正常 vs 异常对比、利用方式、潜在风险） */}
+          <div className="flex flex-col gap-2.5 px-6 py-4">
             <SectionLabel
               step="3"
-              icon={<TerminalIcon className="size-3.5" />}
-              title="PoC 验证"
+              icon={<FileTextIcon className="size-3.5" />}
+              title="详细分析报告"
               extra={
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {fid && finding.evidence.trim() && !finding.inherited && (
+                  {fid && !finding.inherited && (
                     <Button
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={aiGenerating}
-                      onClick={() => void generateAiPocCurl(usingAiSteps)}
+                      disabled={aiReportGenerating}
+                      onClick={() => void generateAiReport(Boolean(detailedReport.trim()))}
                     >
-                      {usingAiSteps ? (
-                        <RefreshCwIcon className={cn("size-3", aiGenerating && "animate-spin")} />
+                      {detailedReport.trim() ? (
+                        <RefreshCwIcon className={cn("size-3", aiReportGenerating && "animate-spin")} />
                       ) : (
                         <SparklesIcon className="size-3" />
                       )}
-                      {aiGenerating ? "AI 推理中…" : usingAiSteps ? "重新生成" : "AI 推理生成"}
-                    </Button>
-                  )}
-                  {allCurlScript && (
-                    <CopyButton
-                      text={allCurlScript}
-                      label="复制全部 cURL"
-                      successMessage="已复制全部 cURL 指令"
-                      variant="ghost"
-                      size="xs"
-                      className="h-6 px-2 text-xs"
-                    />
-                  )}
-                  {(parsedPoc.steps.length > 0 || usingAiSteps) && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => setShowRawPoc((v) => !v)}
-                    >
-                      {showRawPoc ? "cURL 复现" : "原始文本"}
+                      {aiReportGenerating
+                        ? "生成中…"
+                        : detailedReport.trim()
+                          ? "重新生成"
+                          : "AI 生成分析报告"}
                     </Button>
                   )}
                   {detailedReport.trim() && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => setShowMarkdownReport((v) => !v)}
-                    >
-                      {showMarkdownReport ? "收起详细报告" : "详细分析报告"}
-                    </Button>
-                  )}
-                  {finding.evidence.trim() && (
-                    <CopyButton
-                      text={finding.evidence}
-                      label="复制原文"
-                      successMessage="已复制 PoC 原文"
-                      variant="ghost"
-                      size="xs"
-                      className="h-6 px-2 text-xs"
-                    />
+                    <>
+                      <CopyButton
+                        text={detailedReport}
+                        label="复制报告"
+                        successMessage="已复制详细分析报告"
+                        variant="ghost"
+                        size="xs"
+                        className="h-6 px-2 text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => setShowMarkdownReport((v) => !v)}
+                      >
+                        {showMarkdownReport ? "收起" : "展开查看"}
+                      </Button>
+                    </>
                   )}
                 </div>
               }
             />
-
-            {!finding.evidence.trim() ? (
-              <p className="text-xs text-muted-foreground">暂无 PoC 验证输出记录。</p>
-            ) : showRawPoc ? (
-              <pre className="max-h-72 overflow-auto rounded-md bg-muted/50 px-3 py-2.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
-                {parsedPoc.rawText}
-              </pre>
-            ) : (
-              <div className="flex flex-col gap-2.5">
-                {(usingAiSteps || parsedPoc.preconditions.length > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {usingAiSteps && (
-                      <Badge variant="secondary" className="gap-1 text-[11px]">
-                        <SparklesIcon className="size-3" />
-                        AI 推理{aiPocCurl?.model ? ` · ${aiPocCurl.model}` : ""}
-                      </Badge>
-                    )}
-                    {parsedPoc.preconditions.map((pre) => (
-                      <code key={pre} className="rounded bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                        {pre}
-                      </code>
-                    ))}
-                  </div>
-                )}
-                <ol className="flex flex-col gap-2">
-                  {displaySteps.map((st) => (
-                    <li
-                      key={`${st.index}-${st.curl.slice(0, 32)}`}
-                      className="flex items-start gap-2.5 rounded-md border border-border/50 bg-muted/35 px-3 py-2.5"
-                    >
-                      <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold text-primary">
-                        {String(st.index + 1).padStart(2, "0")}
-                      </span>
-                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <code className="break-all font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground">
-                            {st.curl}
-                          </code>
-                          {st.converted && (
-                            <CopyButton
-                              text={st.curl}
-                              label="复制"
-                              size="xs"
-                              successMessage="已复制 cURL 指令"
-                              variant="ghost"
-                              className="h-6 shrink-0 px-2 text-[11px]"
-                            />
-                          )}
-                        </div>
-                        {st.note && (
-                          <div className="text-[11px] text-muted-foreground">说明：{st.note}</div>
-                        )}
-                        {!usingAiSteps && st.converted && st.sourceAction.trim() !== st.curl.trim() && (
-                          <div className="break-all font-mono text-[11px] leading-relaxed text-muted-foreground/85">
-                            原语：{st.sourceAction.replaceAll("\n", " ")}
-                          </div>
-                        )}
-                        {st.result && (
-                          <div className="flex items-start gap-1.5 text-xs text-muted-foreground">
-                            <span className="shrink-0 font-mono text-emerald-600 dark:text-emerald-400">→</span>
-                            <span className="break-words whitespace-pre-wrap">{st.result}</span>
-                          </div>
-                        )}
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-                {parsedPoc.notes.length > 0 && (
-                  <div className="text-[11px] text-muted-foreground">{parsedPoc.notes.join(" · ")}</div>
-                )}
-              </div>
-            )}
-
-            {showMarkdownReport && detailedReport.trim() && (
-              <div className="mt-1 rounded-md bg-muted/25 p-3">
-                <div className="mb-2 flex items-center justify-between">
-                  <span className="font-medium text-xs text-muted-foreground">详细分析报告</span>
-                  <CopyButton
-                    text={detailedReport}
-                    successMessage="已复制详细报告"
-                    variant="ghost"
-                    size="xs"
-                    className="h-6 px-2 text-xs"
-                  />
+            {detailedReport.trim() ? (
+              showMarkdownReport ? (
+                <div className="rounded-lg border border-border/50 bg-muted/20 p-4">
+                  <Markdown text={detailedReport} />
                 </div>
-                <Markdown text={detailedReport} />
-              </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  已生成含「正常/异常行为对比、利用方式与潜在风险」的完整分析报告，点击右上角「展开查看」。
+                </p>
+              )
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                暂无详细分析报告；点击右上角「AI 生成分析报告」可基于真实抓包生成正常与异常行为对比、利用方式及潜在风险分析。
+              </p>
             )}
           </div>
 
-          {/* 4. 真实请求 & 5. 响应 */}
-          <div className="px-5 py-4">{trafficBlock}</div>
+          {/* 04. 关联证据（竖列流 + 真实请求/响应左右对比） */}
+          <div className="px-6 py-4">{trafficBlock}</div>
         </CardContent>
       )}
     </Card>
@@ -1159,7 +990,7 @@ export function ReportTab({ taskId }: { taskId: string }) {
               <FileTextIcon className="size-4" /> 渗透测试报告
             </CardTitle>
             <CardDescription className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-              <span>按「漏洞名称 · 资产地址 · PoC 验证 · 真实请求 · 响应」结构化呈现</span>
+              <span>按「漏洞描述 · 资产地址 · 详细分析报告 · 关联证据（含真实请求与 cURL）」结构化呈现</span>
               <Badge variant="secondary">共 {findings.length} 个漏洞</Badge>
               {counts.critical > 0 && <Badge variant="destructive">严重 {counts.critical}</Badge>}
               {counts.high > 0 && <Badge variant="outline">高危 {counts.high}</Badge>}

@@ -619,6 +619,11 @@ export const api = {
       `/exploration/findings/${id}/poc-curl${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { refresh },
     ),
+  generateFindingAIReport: (id: string, refresh = false, contextTask?: string) =>
+    post<import("./types").FindingAIReport>(
+      `/exploration/findings/${id}/report-ai${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      { refresh },
+    ),
   editFindingTraffic: (
     id: string,
     bindingId: string,

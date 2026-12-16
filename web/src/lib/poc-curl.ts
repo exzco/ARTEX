@@ -22,6 +22,13 @@ export interface PocCurlStep {
 }
 
 export function shellQuote(value: string): string {
+  if (/[\r\n]/.test(value)) {
+    return `$'${value
+      .replaceAll("\\", "\\\\")
+      .replaceAll("'", "\\'")
+      .replaceAll("\r", "\\r")
+      .replaceAll("\n", "\\n")}'`;
+  }
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
@@ -203,7 +210,7 @@ function assembleCurlCommand(opts: {
   headers?: Array<{ name: string; value: string }>;
   body?: string;
   formFields?: string[];
-  setupCommand?: string;
+  stdinPayload?: string;
 }): string {
   const parts: string[] = ["curl -i"];
   const { useGetFlag, urlArg, queryFlags } = formatUrlAndQueryFlags(opts.method, opts.url);
@@ -258,7 +265,7 @@ function assembleCurlCommand(opts: {
   }
 
   const cmd = parts.join(" ");
-  return opts.setupCommand ? `${opts.setupCommand} && ${cmd}` : cmd;
+  return opts.stdinPayload ? `${cmd} <<< ${shellQuote(opts.stdinPayload)}` : cmd;
 }
 
 function parseInlineHttpStep(rawAction: string): {
@@ -268,7 +275,7 @@ function parseInlineHttpStep(rawAction: string): {
   headers: Array<{ name: string; value: string }>;
   body?: string;
   formFields?: string[];
-  setupCommand?: string;
+  stdinPayload?: string;
   detectedParam?: string;
 } | null {
   const normalized = rawAction.replaceAll("\r\n", "\n");
@@ -293,7 +300,7 @@ function parseInlineHttpStep(rawAction: string): {
   let rawTarget = rest;
   let body: string | undefined;
   let formFields: string[] | undefined;
-  let setupCommand: string | undefined;
+  let stdinPayload: string | undefined;
   const headers: Array<{ name: string; value: string }> = [];
 
   // Multipart upload syntax: "multipart uploaded=@file.php (<?php ... ?>)"
@@ -301,13 +308,17 @@ function parseInlineHttpStep(rawAction: string): {
   if (multiIdx > 0) {
     rawTarget = rest.slice(0, multiIdx).trim();
     const multiPart = rest.slice(multiIdx).replace(/^\s*multipart\s*/i, "").trim();
-    const fileMatch = /^([a-zA-Z_][a-zA-Z0-9_.-]*=@([^\s(]+))(?:\s*\(([\s\S]+)\))?/.exec(multiPart);
+    const fileMatch = /^([a-zA-Z_][a-zA-Z0-9_.-]*)=@([^\s(]+)(?:\s*\(([\s\S]+)\))?/.exec(multiPart);
     if (fileMatch) {
-      formFields = [fileMatch[1]];
+      const fieldName = fileMatch[1];
       const filename = fileMatch[2];
       const fileContent = fileMatch[3]?.trim();
       if (fileContent && (fileContent.includes("<?") || fileContent.includes("<") || fileContent.length >= 4)) {
-        setupCommand = `printf '%s' ${shellQuote(fileContent)} > ${shellQuote(filename)}`;
+        const mimeSuffix = filename.toLowerCase().endsWith(".php") ? ";type=application/x-php" : "";
+        formFields = [`${fieldName}=@-;filename=${filename}${mimeSuffix}`];
+        stdinPayload = fileContent;
+      } else {
+        formFields = [`${fieldName}=@${filename}`];
       }
     }
   } else {
@@ -366,7 +377,7 @@ function parseInlineHttpStep(rawAction: string): {
     if (pm) detectedParam = pm[1];
   }
 
-  return { method, rawTarget, cookie: inlineCookie, headers, body, formFields, setupCommand, detectedParam };
+  return { method, rawTarget, cookie: inlineCookie, headers, body, formFields, stdinPayload, detectedParam };
 }
 
 function resolveTargetUrl(rawTarget: string, origin?: string, lastEndpointBase?: string): string | null {
@@ -415,7 +426,11 @@ export function convertStepsToCurl(steps: PocStepInput[], ctx: PocCurlContext): 
     if (/^(?:\$\s*)?curl\s+/i.test(action)) {
       return {
         index,
-        curl: action.replace(/^\$\s*/, ""),
+        curl: action
+          .replace(/^\$\s*/, "")
+          .replace(/\\\r?\n\s*/g, " ")
+          .replace(/[\r\n]+/g, " ")
+          .trim(),
         converted: true,
         sourceAction: st.action,
         result: st.result,
@@ -438,7 +453,7 @@ export function convertStepsToCurl(steps: PocStepInput[], ctx: PocCurlContext): 
           headers: [...defaultHeaders, ...httpParsed.headers],
           body: httpParsed.body,
           formFields: httpParsed.formFields,
-          setupCommand: httpParsed.setupCommand,
+          stdinPayload: httpParsed.stdinPayload,
         });
         return {
           index,

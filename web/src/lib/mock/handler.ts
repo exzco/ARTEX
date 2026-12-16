@@ -2019,6 +2019,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       cached: false,
     };
   }
+  if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "report-ai" && m === "POST") {
+    const findingID = seg[2];
+    const finding = mockFindings.find((item) => item.id === findingID || item.finding_id === findingID);
+    if (!finding) throw new Error("漏洞不存在");
+    return {
+      report: `## 正常与异常行为对比\n- **正常情况**：接口按业务规则校验参数并返回常规业务数据或标准拒绝提示。\n- **异常情况**：构造特定输入后触发非预期执行，响应中包含异常回显或突破权限边界。\n\n## 漏洞利用方式\n- 针对 ${finding.assets?.[0]?.label ?? "目标接口"} 提交异常载荷即可复现。\n\n## 潜在风险与影响范围\n- 可能导致敏感信息泄露或系统控制权失陷。`,
+      model: "mock-llm",
+      generated_at: new Date().toISOString(),
+      cached: false,
+    };
+  }
   // 关联流量证据:列表 / 绑定 / 编辑 / 解绑 / 排序 / 单条报文详情(demo 内存态)。
   // seg = ["exploration","findings",<id>,"traffic", ...]
   if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "traffic") {
