@@ -2249,7 +2249,6 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
-  if (path === "/settings/siem/test") return { ok: true };
   if (path.startsWith("/tasks/") && path.endsWith("/rate-limit") && m === "PATCH") {
     const id = path.split("/")[2];
     const existing = D.tasks.find((item) => item.id === id) ?? D.tasks[0];

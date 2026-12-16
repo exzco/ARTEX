@@ -9,9 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +18,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
@@ -89,26 +86,6 @@ func waitForProxyReady(t *testing.T, addr string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("proxy %s did not start listening in time", addr)
-}
-
-func readSIEMEvents(t *testing.T, path string) []audit.Event {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read SIEM file %s: %v", path, err)
-	}
-	var out []audit.Event
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var ev audit.Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("unmarshal SIEM line %q: %v", line, err)
-		}
-		out = append(out, ev)
-	}
-	return out
 }
 
 func newMockStreamableMCPServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
@@ -191,7 +168,7 @@ func saveTestSettingGuard(t *testing.T, pg *db.DB, key string) {
 	})
 }
 
-func TestFourAgentRolesGuardAndSIEME2E(t *testing.T) {
+func TestFourAgentRolesGuardE2E(t *testing.T) {
 	if _, _, err := db.DSN(); err != nil {
 		t.Skip("no test database configured")
 	}
@@ -201,16 +178,6 @@ func TestFourAgentRolesGuardAndSIEME2E(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-
-	saveTestSettingGuard(t, m.pg, settingSIEMConfig)
-	siemLog := filepath.Join(dir, "siem-guard.jsonl")
-	if err := m.SetSIEMConfig(audit.SIEMConfig{
-		Enabled:     true,
-		FileEnabled: true,
-		FilePath:    siemLog,
-	}); err != nil {
-		t.Fatalf("SetSIEMConfig: %v", err)
-	}
 
 	prevTools, err := m.interceptor.GetEnabledTools()
 	if err != nil {
@@ -509,7 +476,7 @@ func TestFourAgentRolesGuardAndSIEME2E(t *testing.T) {
 		t.Fatalf("expected MCP remote_probe to execute once via ExecuteExtraTool, got %d", mcpCalls.Load())
 	}
 
-	// 4) ChatAgent: Tier 0 (LS) exempt -> Tier 2 explicit deny -> SIEM gets conv_id attribution.
+	// 4) ChatAgent: Tier 0 (LS) exempt -> Tier 2 explicit deny with conv_id attribution.
 	conv, err := m.pg.CreateConversation("worker", "guard e2e chat", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -593,36 +560,6 @@ func TestFourAgentRolesGuardAndSIEME2E(t *testing.T) {
 	if !sawMCPUnwrapped {
 		t.Fatalf("Tier 2 Judge never saw unwrapped ExecuteExtraTool MCP call; got %+v", capturedInputs)
 	}
-
-	// Flush SIEM sink and verify tool_guard events for all 4 agent classes.
-	m.siem.Close()
-	events := readSIEMEvents(t, siemLog)
-	var gotPlannerTier1, gotPlannerTier2, gotMainFailClosed, gotWorkerMCP, gotChatDeny bool
-	for _, ev := range events {
-		if ev.EventType != "tool_guard" {
-			continue
-		}
-		toolName, _ := ev.Payload["tool"].(string)
-		outcome, _ := ev.Payload["outcome"].(string)
-		ruleName, _ := ev.Payload["rule_name"].(string)
-		wrapped, _ := ev.Payload["wrapped_tool"].(string)
-		switch {
-		case ev.TaskID == task.ID && ev.AgentRole == "planner" && outcome == "denied" && strings.HasPrefix(ruleName, "tier1-e2e-block-"):
-			gotPlannerTier1 = true
-		case ev.TaskID == task.ID && ev.AgentRole == "planner" && outcome == "allowed" && toolName == "Bash":
-			gotPlannerTier2 = true
-		case ev.TaskID == task.ID && ev.AgentRole == "mainagent" && outcome == "denied" && toolName == "Bash":
-			gotMainFailClosed = true
-		case ev.TaskID == task.ID && strings.HasPrefix(ev.AgentRole, "worker") && toolName == "mcp__"+mcpName+"__remote_probe" && wrapped == actool.ExecuteExtraToolName && outcome == "allowed":
-			gotWorkerMCP = true
-		case ev.ConvID == conv.ID && ev.AgentRole == "worker" && outcome == "denied" && toolName == "Bash":
-			gotChatDeny = true
-		}
-	}
-	if !gotPlannerTier1 || !gotPlannerTier2 || !gotMainFailClosed || !gotWorkerMCP || !gotChatDeny {
-		t.Fatalf("missing expected tool_guard SIEM events: plannerT1=%v plannerT2=%v mainFC=%v workerMCP=%v chatDeny=%v; events=%+v",
-			gotPlannerTier1, gotPlannerTier2, gotMainFailClosed, gotWorkerMCP, gotChatDeny, events)
-	}
 }
 
 // startUpstreamSearchMockProxy terminates HTTP CONNECT tunnels locally for HTTPS
@@ -694,20 +631,11 @@ func TestUnifiedEgressShimAndRateLimitE2E(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 	waitForProxyReady(t, m.ProxyAddr())
 
-	saveTestSettingGuard(t, m.pg, settingSIEMConfig)
 	saveTestSettingGuard(t, m.pg, settingRateLimitConfig)
 	saveTestSettingGuard(t, m.pg, settingWebSearchOn)
 	saveTestSettingGuard(t, m.pg, settingWebSearchBackend)
 	saveTestSettingGuard(t, m.pg, settingTavilyKey)
 
-	siemLog := filepath.Join(dir, "siem-egress.jsonl")
-	if err := m.SetSIEMConfig(audit.SIEMConfig{
-		Enabled:     true,
-		FileEnabled: true,
-		FilePath:    siemLog,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := m.SetRateLimitConfig(traffic.RateLimitConfig{
 		Enabled:        true,
 		DefaultQPS:     50,
@@ -975,20 +903,5 @@ func TestUnifiedEgressShimAndRateLimitE2E(t *testing.T) {
 	limitedRows, _, err := m.traffic.Page(traffic.PageQuery{TaskID: task.ID, PolicyAction: "rate_limited", RespMin: -1, RespMax: -1}, 0, 20)
 	if err != nil || len(limitedRows) == 0 {
 		t.Fatalf("expected rate_limited SQLite rows for task %s, got rows=%+v err=%v", task.ID, limitedRows, err)
-	}
-
-	m.siem.Close()
-	events := readSIEMEvents(t, siemLog)
-	var gotRecorded, gotRateLimited bool
-	for _, ev := range events {
-		if ev.EventType == "traffic_exchange" && ev.TaskID == task.ID {
-			gotRecorded = true
-		}
-		if ev.EventType == "traffic_rate_limited" && ev.TaskID == task.ID {
-			gotRateLimited = true
-		}
-	}
-	if !gotRecorded || !gotRateLimited {
-		t.Fatalf("missing expected SIEM traffic events: recorded=%v rate_limited=%v", gotRecorded, gotRateLimited)
 	}
 }

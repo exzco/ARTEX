@@ -3337,7 +3337,6 @@ export const settings: Settings = {
   workers: 3,
   llm_pool_enabled: true,
   llm_pool_bind_fallback: false,
-  noa_compaction: false,
   rate_limit: {
     enabled: true,
     default_qps: 20,
@@ -3346,19 +3345,6 @@ export const settings: Settings = {
     queue_timeout_ms: 15000,
     max_queue_depth: 64,
   },
-  siem: {
-    enabled: false,
-    file_enabled: false,
-    file_path: "",
-    syslog_enabled: false,
-    syslog_network: "udp",
-    syslog_addr: "",
-    syslog_tag: "artex-guard",
-    webhook_enabled: false,
-    webhook_url: "",
-    webhook_timeout_ms: 3000,
-  },
-  siem_stats: { sent: 0, failed: 0, dropped: 0 },
 };
 
 // ── LLM 轮询（故障转移）──────────────────────────────────────────────────────

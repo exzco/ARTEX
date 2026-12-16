@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
@@ -32,9 +31,6 @@ func TestGuardSettingsAndRateLimitAPI(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tr.Close() })
 
-	sink := audit.NewSink(audit.SIEMConfig{})
-	t.Cleanup(sink.Close)
-
 	m := &Manager{
 		dir:         dir,
 		pg:          pg,
@@ -42,11 +38,9 @@ func TestGuardSettingsAndRateLimitAPI(t *testing.T) {
 		traffic:     tr,
 		tasks:       map[string]*Task{},
 		interceptor: intercept.New(pg),
-		siem:        sink,
 		trafficOn:   true,
 		rateLimit:   traffic.DefaultRateLimitConfig(),
 	}
-	tr.SetAuditSink(sink)
 	tr.SetRateLimitConfig(m.rateLimit)
 
 	s := &Server{m: m, engine: NewEngine(m), jwtKey: []byte("guard-settings-test-key")}
@@ -72,17 +66,11 @@ func TestGuardSettingsAndRateLimitAPI(t *testing.T) {
 
 	// Preserve existing DB settings after test.
 	prevRL, hadRL, _ := pg.GetSetting(settingRateLimitConfig)
-	prevSIEM, hadSIEM, _ := pg.GetSetting(settingSIEMConfig)
 	t.Cleanup(func() {
 		if hadRL {
 			_ = pg.SetSetting(settingRateLimitConfig, prevRL)
 		} else {
 			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingRateLimitConfig)
-		}
-		if hadSIEM {
-			_ = pg.SetSetting(settingSIEMConfig, prevSIEM)
-		} else {
-			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingSIEMConfig)
 		}
 	})
 
@@ -110,46 +98,6 @@ func TestGuardSettingsAndRateLimitAPI(t *testing.T) {
 	}
 	if got := tr.GetRateLimitConfig(); got.DefaultQPS != 12.5 || got.MaxConcurrency != 8 {
 		t.Fatalf("traffic limiter did not update live: %+v", got)
-	}
-
-	// SIEM test endpoint should write to JSONL file and return ok=true.
-	jsonlPath := filepath.Join(dir, "siem-test.jsonl")
-	testRec := reqJSON("POST", "/api/settings/siem/test", map[string]any{
-		"enabled":      true,
-		"file_enabled": true,
-		"file_path":    jsonlPath,
-	})
-	if testRec.Code != 200 {
-		t.Fatalf("POST /api/settings/siem/test: %d %s", testRec.Code, testRec.Body.String())
-	}
-	var testResp struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal(testRec.Body.Bytes(), &testResp)
-	if !testResp.OK {
-		t.Fatalf("expected SIEM test ok=true, got %+v", testResp)
-	}
-
-	// Empty {} body should test the currently persisted SIEM config.
-	saveResp := reqJSON("PUT", "/api/settings", map[string]any{
-		"siem": map[string]any{
-			"enabled":      true,
-			"file_enabled": true,
-			"file_path":    jsonlPath,
-		},
-	})
-	if saveResp.Code != 200 {
-		t.Fatalf("PUT /api/settings siem: %d %s", saveResp.Code, saveResp.Body.String())
-	}
-	emptyTestRec := reqJSON("POST", "/api/settings/siem/test", map[string]any{})
-	var emptyTestResp struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	_ = json.Unmarshal(emptyTestRec.Body.Bytes(), &emptyTestResp)
-	if !emptyTestResp.OK {
-		t.Fatalf("expected SIEM test with {} body to test saved config and return ok=true, got %+v", emptyTestResp)
 	}
 
 	// Task creation & PATCH /api/tasks/{id}/rate-limit persistence.

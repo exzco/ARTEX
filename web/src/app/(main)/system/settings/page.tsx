@@ -4,13 +4,11 @@ import * as React from "react";
 
 import {
   CpuIcon,
-  FlaskConicalIcon,
   GaugeIcon,
   KeyboardIcon,
   RadioTowerIcon,
   SearchIcon,
   ShieldAlertIcon,
-  ShieldCheckIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -22,7 +20,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { RateLimitConfig, Settings, SIEMConfig, SIEMStats } from "@/lib/types";
+import type { RateLimitConfig, Settings } from "@/lib/types";
 
 
 export default function SystemSettingsPage() {
@@ -49,8 +47,6 @@ export default function SystemSettingsPage() {
   // 操作约束注入范围(默认都开)。
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
-  // 实验功能:noa 上下文压缩(默认关)。
-  const [noaCompaction, setNoaCompaction] = React.useState(false);
   // 统一代理出口限流默认值。
   const [rateLimit, setRateLimit] = React.useState<RateLimitConfig>({
     enabled: true,
@@ -61,22 +57,6 @@ export default function SystemSettingsPage() {
     max_queue_depth: 64,
   });
   const [savingRateLimit, setSavingRateLimit] = React.useState(false);
-  // SIEM 实时审计外发配置。
-  const [siem, setSIEM] = React.useState<SIEMConfig>({
-    enabled: false,
-    file_enabled: false,
-    file_path: "",
-    syslog_enabled: false,
-    syslog_network: "udp",
-    syslog_addr: "",
-    syslog_tag: "artex-guard",
-    webhook_enabled: false,
-    webhook_url: "",
-    webhook_timeout_ms: 3000,
-  });
-  const [siemStats, setSIEMStats] = React.useState<SIEMStats>({ sent: 0, failed: 0, dropped: 0 });
-  const [savingSIEM, setSavingSIEM] = React.useState(false);
-  const [testingSIEM, setTestingSIEM] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -93,10 +73,7 @@ export default function SystemSettingsPage() {
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
-    setNoaCompaction(!!s.noa_compaction);
     if (s.rate_limit) setRateLimit(s.rate_limit);
-    if (s.siem) setSIEM(s.siem);
-    if (s.siem_stats) setSIEMStats(s.siem_stats);
   }, []);
 
   const saveWorkers = () => {
@@ -156,30 +133,6 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingRateLimit(false));
   };
 
-  const saveSIEM = () => {
-    setSavingSIEM(true);
-    api
-      .setSettings({ siem })
-      .then((s) => {
-        apply(s);
-        toast.success("已保存 SIEM 审计外发配置");
-      })
-      .catch((e) => toast.error("保存失败：" + (e as Error).message))
-      .finally(() => setSavingSIEM(false));
-  };
-
-  const testSIEM = () => {
-    setTestingSIEM(true);
-    api
-      .testSIEM(siem)
-      .then((r) => {
-        if (r.ok) toast.success("SIEM 测试事件外发成功");
-        else toast.error("SIEM 测试外发失败：" + (r.error || "未知错误"));
-      })
-      .catch((e) => toast.error("SIEM 测试外发失败：" + (e as Error).message))
-      .finally(() => setTestingSIEM(false));
-  };
-
   const toggleInjectPlanner = (v: boolean) => {
     setInjectPlanner(v); // optimistic
     api
@@ -210,20 +163,6 @@ export default function SystemSettingsPage() {
       .setSettings({ constraints_inject_worker: v })
       .then(apply)
       .catch(() => setInjectWorker(!v)); // revert on failure
-  };
-
-  const toggleNoaCompaction = (v: boolean) => {
-    setNoaCompaction(v); // optimistic
-    api
-      .setSettings({ noa_compaction: v })
-      .then((s) => {
-        apply(s);
-        toast.success(v ? "已开启 noa 上下文压缩（对之后启动的运行生效）" : "已关闭 noa 上下文压缩（恢复内置压缩）");
-      })
-      .catch((e) => {
-        setNoaCompaction(!v); // revert on failure
-        toast.error(`保存失败：${(e as Error).message}`);
-      });
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
@@ -455,34 +394,6 @@ export default function SystemSettingsPage() {
                 onCheckedChange={toggleInjectWorker}
               />
             </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <FlaskConicalIcon className="size-4" />
-              实验功能
-            </CardTitle>
-            <CardDescription>
-              尚在验证中的机制，默认关闭。可能改变 Agent 行为或影响稳定性，请在了解影响后启用。
-              <br />
-              <b>noa 上下文压缩</b>：由模型主动压缩长对话历史（norma v0.4.0）。开启后平台接入的四类 Agent（
-              <b>规划者 / 执行者 / 主 Agent / 对话</b>）改用 noa 接管上下文，取代内置压缩，
-              压缩原文会归档到任务工作目录下便于回溯。切换即时生效（对之后启动的运行生效），无需重建 Agent；
-              关闭后立即恢复内置压缩。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
-            </Label>
-            <Switch
-              id="noa-compaction"
-              checked={noaCompaction}
-              disabled={!loaded}
-              onCheckedChange={toggleNoaCompaction}
-            />
           </CardContent>
         </Card>
 
@@ -737,8 +648,7 @@ export default function SystemSettingsPage() {
               代理出口频率与并发限制（默认全局）
             </CardTitle>
             <CardDescription>
-              在统一代理出口按「任务 × 目标主机」平滑限流；队列超时或溢出时返回平台 429 并记录到流量库与
-              SIEM（具体任务可在任务概览页独立覆盖）。
+              在统一代理出口按「任务 × 目标主机」平滑限流；队列超时或溢出时返回平台 429 并记录到流量库（具体任务可在任务概览页独立覆盖）。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -809,125 +719,6 @@ export default function SystemSettingsPage() {
             <div className="flex justify-end">
               <Button onClick={saveRateLimit} disabled={!loaded || savingRateLimit}>
                 {savingRateLimit ? "保存中…" : "保存限流策略"}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="mb-4 break-inside-avoid md:mb-6">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <ShieldCheckIcon className="size-4" />
-              SIEM 安全审计实时外发
-            </CardTitle>
-            <CardDescription>
-              将工具调用安全护栏裁决（tool_guard）、代理全量往来（traffic_exchange）、透传元数据与平台限流事件异步结构化外发。
-              <span className="ml-2 font-mono text-xs">
-                （已发 {siemStats.sent} · 失败 {siemStats.failed} · 丢弃 {siemStats.dropped}）
-              </span>
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <Label htmlFor="siem-enabled" className="text-sm font-normal text-muted-foreground">
-                启用 SIEM 异步外发
-              </Label>
-              <Switch
-                id="siem-enabled"
-                checked={siem.enabled}
-                disabled={!loaded || savingSIEM}
-                onCheckedChange={(v) => setSIEM((c) => ({ ...c, enabled: v }))}
-              />
-            </div>
-
-            <div className="grid gap-2 rounded-md border p-2.5">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-medium">JSONL 审计日志文件</Label>
-                <Switch
-                  checked={siem.file_enabled}
-                  disabled={!loaded || savingSIEM}
-                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, file_enabled: v }))}
-                />
-              </div>
-              {siem.file_enabled && (
-                <Input
-                  className="font-mono text-xs"
-                  placeholder="/app/data/audit/siem.jsonl"
-                  value={siem.file_path}
-                  disabled={!loaded || savingSIEM}
-                  onChange={(e) => setSIEM((c) => ({ ...c, file_path: e.target.value }))}
-                />
-              )}
-            </div>
-
-            <div className="grid gap-2 rounded-md border p-2.5">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-medium">Syslog (RFC3164)</Label>
-                <Switch
-                  checked={siem.syslog_enabled}
-                  disabled={!loaded || savingSIEM}
-                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, syslog_enabled: v }))}
-                />
-              </div>
-              {siem.syslog_enabled && (
-                <div className="grid grid-cols-3 gap-2">
-                  <Select
-                    value={siem.syslog_network || "udp"}
-                    onValueChange={(v) => setSIEM((c) => ({ ...c, syslog_network: v }))}
-                  >
-                    <SelectTrigger className="text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="udp">UDP</SelectItem>
-                      <SelectItem value="tcp">TCP</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <Input
-                    className="col-span-2 font-mono text-xs"
-                    placeholder="127.0.0.1:514"
-                    value={siem.syslog_addr}
-                    onChange={(e) => setSIEM((c) => ({ ...c, syslog_addr: e.target.value }))}
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="grid gap-2 rounded-md border p-2.5">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-medium">Webhook HTTP POST</Label>
-                <Switch
-                  checked={siem.webhook_enabled}
-                  disabled={!loaded || savingSIEM}
-                  onCheckedChange={(v) => setSIEM((c) => ({ ...c, webhook_enabled: v }))}
-                />
-              </div>
-              {siem.webhook_enabled && (
-                <div className="grid gap-2 sm:grid-cols-3">
-                  <Input
-                    className="font-mono text-xs sm:col-span-2"
-                    placeholder="https://siem.example.com/ingest"
-                    value={siem.webhook_url}
-                    onChange={(e) => setSIEM((c) => ({ ...c, webhook_url: e.target.value }))}
-                  />
-                  <Input
-                    type="number"
-                    min={100}
-                    className="font-mono text-xs"
-                    placeholder="超时 ms"
-                    value={siem.webhook_timeout_ms}
-                    onChange={(e) => setSIEM((c) => ({ ...c, webhook_timeout_ms: Number(e.target.value) || 3000 }))}
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={testSIEM} disabled={!loaded || testingSIEM}>
-                {testingSIEM ? "测试中…" : "测试外发"}
-              </Button>
-              <Button onClick={saveSIEM} disabled={!loaded || savingSIEM}>
-                {savingSIEM ? "保存中…" : "保存 SIEM 配置"}
               </Button>
             </div>
           </CardContent>

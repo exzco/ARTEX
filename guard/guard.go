@@ -14,10 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
 	actool "github.com/Autumn-27/norma/tool"
@@ -39,7 +37,6 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
-	siem        atomic.Pointer[audit.Sink]
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -48,15 +45,6 @@ func New() *Guard { return newGuard(nil) }
 
 // NewWithInterceptor creates a Guard with user-configured intercept rules.
 func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
-
-// SetAuditSink attaches an asynchronous SIEM audit sink to record tool-guardrail
-// verdicts cleanly. Safe to call concurrently.
-func (g *Guard) SetAuditSink(s *audit.Sink) {
-	if g == nil {
-		return
-	}
-	g.siem.Store(s)
-}
 
 func newGuard(ic *intercept.Interceptor) *Guard {
 	g := &Guard{attrib: map[string]int{}, interceptor: ic}
@@ -156,55 +144,21 @@ func (g *Guard) applyIntercept(ctx context.Context, rawTool string, rawInput []b
 	switch dec.Action {
 	case "deny":
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, evalTool, evalInput, "denied")
-		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
 		return g.block(evalTool, systemBlockMessage(dec.Message), "")
 	case "allow":
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, evalTool, evalInput, "allowed")
-		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "allowed")
 		return hook.Result{}
 	case "ask":
 		if ctx.Err() != nil {
-			g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
 			return g.block(evalTool, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, evalTool, evalInput) {
-			g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "denied")
 			return g.block(evalTool, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
 		}
-		g.emitGuardSIEM(ctx, evalTool, rawTool, dec, "allowed")
 		return hook.Result{}
 	}
 	return hook.Result{}
-}
-
-func (g *Guard) emitGuardSIEM(ctx context.Context, evalTool, rawTool string, dec intercept.Decision, outcome string) {
-	s := g.siem.Load()
-	if s == nil {
-		return
-	}
-	taskID, agentLabel := intercept.TaskInfoFromContext(ctx)
-	payload := map[string]any{
-		"tool":           evalTool,
-		"action":         dec.Action,
-		"outcome":        outcome,
-		"reason":         dec.Message,
-		"rule_name":      dec.RuleName,
-		"rule_id":        dec.RuleID,
-		"model_fallback": dec.ModelFallback,
-		"profile_id":     dec.ProfileID,
-	}
-	if rawTool != "" && rawTool != evalTool {
-		payload["wrapped_tool"] = rawTool
-	}
-	s.Emit(audit.Event{
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		EventType: "tool_guard",
-		TaskID:    taskID,
-		AgentRole: agentLabel,
-		ConvID:    intercept.ConvIDFromContext(ctx),
-		Payload:   payload,
-	})
 }
 
 // systemBlockMessage frames an intercept block as an ARTEX platform-governance

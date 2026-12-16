@@ -30,7 +30,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/audit"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -193,7 +192,6 @@ type Traffic struct {
 	// to the originating task/intent/agent attribution.
 	connAttr sync.Map // addr(string) -> Attribution
 	limiter  *rateLimiter
-	siem     atomic.Pointer[audit.Sink]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -453,15 +451,6 @@ func (t *Traffic) stopping() bool {
 }
 func (t *Traffic) DB() *sql.DB { return t.db }
 
-// SetAuditSink attaches an asynchronous SIEM audit sink to record traffic,
-// passthrough, and proxy rate-limit events.
-func (t *Traffic) SetAuditSink(s *audit.Sink) {
-	if t == nil {
-		return
-	}
-	t.siem.Store(s)
-}
-
 // SetRateLimitConfig replaces the proxy egress rate-limit policy.
 func (t *Traffic) SetRateLimitConfig(cfg RateLimitConfig) {
 	if t == nil || t.limiter == nil {
@@ -629,28 +618,12 @@ func (t *Traffic) nextID(now time.Time) string {
 	return fmt.Sprintf("%d-%06d", now.Unix(), n%1000000)
 }
 
-func (t *Traffic) emitSIEM(eventType string, attr Attribution, payload map[string]any) {
-	s := t.siem.Load()
-	if s == nil {
-		return
-	}
-	s.Emit(audit.Event{
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		EventType: eventType,
-		TaskID:    attr.TaskID,
-		IntentID:  attr.IntentID,
-		AgentRole: attr.AgentRole,
-		ConvID:    attr.ConvID,
-		Payload:   payload,
-	})
-}
-
 func (t *Traffic) recordPassthroughTunnel(f *mproxy.Flow, host string, attr Attribution, note string) {
 	rawURL := "https://" + host
 	if f != nil && f.Request != nil && f.Request.URL != nil && f.Request.URL.String() != "" {
 		rawURL = f.Request.URL.String()
 	}
-	t.recordMetaExchange(attr, host, http.MethodConnect, "/", rawURL, 0, "", "", "HTTP 0 (passthrough)", "passthrough", note, "traffic_passthrough")
+	t.recordMetaExchange(attr, host, http.MethodConnect, "/", rawURL, 0, "", "", "HTTP 0 (passthrough)", "passthrough", note)
 }
 
 func (t *Traffic) recordRateLimited(f *mproxy.Flow, host string, attr Attribution, reason string) {
@@ -670,7 +643,7 @@ func (t *Traffic) recordRateLimited(f *mproxy.Flow, host string, attr Attributio
 			reqHead = fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 		}
 	}
-	t.recordMetaExchange(attr, host, method, tmpl, rawURL, http.StatusTooManyRequests, reqHead, "", "HTTP 429\nX-Artex-Guard: ratelimit\n", "rate_limited", reason, "traffic_rate_limited")
+	t.recordMetaExchange(attr, host, method, tmpl, rawURL, http.StatusTooManyRequests, reqHead, "", "HTTP 429\nX-Artex-Guard: ratelimit\n", "rate_limited", reason)
 }
 
 func (t *Traffic) recordErrorFlow(f *mproxy.Flow, kind string, err error) {
@@ -693,14 +666,13 @@ func (t *Traffic) recordErrorFlow(f *mproxy.Flow, kind string, err error) {
 		host = hostOnly(f.Request.Raw().Host)
 	}
 	policyAction := kind
-	eventType := "traffic_passthrough"
 	if proxyCausedErr(err) {
 		policyAction = "passthrough"
 	}
-	t.recordMetaExchange(attr, host, method, tmpl, rawURL, 0, reqHead, "", "", policyAction, err.Error(), eventType)
+	t.recordMetaExchange(attr, host, method, tmpl, rawURL, 0, reqHead, "", "", policyAction, err.Error())
 }
 
-func (t *Traffic) recordMetaExchange(attr Attribution, host, method, tmpl, rawURL string, status int, reqHead, reqBody, respHead, policyAction, note, eventType string) {
+func (t *Traffic) recordMetaExchange(attr Attribution, host, method, tmpl, rawURL string, status int, reqHead, reqBody, respHead, policyAction, note string) {
 	if t == nil || t.db == nil {
 		return
 	}
@@ -724,19 +696,7 @@ VALUES(?,?,?,NULL,?,?,NULL)`,
 		id, reqHead, []byte(reqBody), respHead, []byte(note)); err != nil {
 		return
 	}
-	if err := tx.Commit(); err != nil {
-		return
-	}
-	t.emitSIEM(eventType, attr, map[string]any{
-		"id":            id,
-		"host":          host,
-		"method":        method,
-		"url":           rawURL,
-		"status":        status,
-		"policy_action": policyAction,
-		"note":          note,
-		"req_head":      reqHead,
-	})
+	_ = tx.Commit()
 }
 
 // record persists one exchange entirely in SQLite: metadata, bodies and the
@@ -818,23 +778,6 @@ VALUES(?,?,?,?,?,?,?)`,
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
 		return
 	}
-	t.emitSIEM("traffic_exchange", attr, map[string]any{
-		"id":            id,
-		"host":          host,
-		"method":        method,
-		"url":           url,
-		"status":        f.Response.StatusCode,
-		"content_type":  ct,
-		"req_len":       len(f.Request.Body),
-		"resp_len":      len(f.Response.Body),
-		"req_head":      reqHead,
-		"req_body":      string(reqB.inline),
-		"req_blob":      reqB.hash,
-		"resp_head":     respHead,
-		"resp_body":     string(respB.inline),
-		"resp_blob":     respB.hash,
-		"policy_action": "recorded",
-	})
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in

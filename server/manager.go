@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/audit"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
@@ -259,7 +257,6 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
-	siem        *audit.Sink
 	enrichShim  *traffic.Shim
 	rateLimit   traffic.RateLimitConfig
 }
@@ -278,7 +275,6 @@ const (
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy     = "global_proxy"
 	settingRateLimitConfig = "rate_limit_config"
-	settingSIEMConfig      = "siem_config"
 	settingWorkers     = "workers"
 	settingLLMRecord   = "llm_record"
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
@@ -290,10 +286,6 @@ const (
 	// 任务并发上限:开关 + 上限数。默认关闭;开启后默认上限 5(见 defaultConcurrencyLimit)。
 	settingConcurrencyOn    = "task_concurrency_enabled"
 	settingConcurrencyLimit = "task_concurrency_limit"
-	// 实验功能:noa 模型驱动上下文压缩(norma v0.4.0)。默认关闭——开启后平台接入的四类
-	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
-	// 每 run 读一次,切换只影响之后启动的 run。
-	settingNoaCompaction = "noa_compaction"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -426,13 +418,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			}()
 		}
 	}
-	// Load persisted audit SIEM forwarding config and proxy rate-limit defaults.
-	siemCfg := loadSIEMSetting(pg)
-	m.siem = audit.NewSink(siemCfg)
+	// Load persisted proxy rate-limit defaults.
 	rlCfg := loadRateLimitSetting(pg)
 	m.rateLimit = rlCfg
 	if m.traffic != nil {
-		m.traffic.SetAuditSink(m.siem)
 		m.traffic.SetRateLimitConfig(rlCfg)
 		// Mandatory always-on capture whenever the proxy is initialized.
 		m.trafficOn = true
@@ -522,22 +511,6 @@ func loadRateLimitSetting(pg *pgdb.DB) traffic.RateLimitConfig {
 	return cfg
 }
 
-func loadSIEMSetting(pg *pgdb.DB) audit.SIEMConfig {
-	var cfg audit.SIEMConfig
-	if pg == nil {
-		return cfg
-	}
-	raw, ok, err := pg.GetSetting(settingSIEMConfig)
-	if err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return cfg
-	}
-	var parsed audit.SIEMConfig
-	if json.Unmarshal([]byte(raw), &parsed) == nil {
-		return parsed
-	}
-	return cfg
-}
-
 // RateLimitConfig returns the global default proxy rate-limit configuration.
 func (m *Manager) RateLimitConfig() traffic.RateLimitConfig {
 	m.mu.RLock()
@@ -564,52 +537,6 @@ func (m *Manager) SetRateLimitConfig(cfg traffic.RateLimitConfig) error {
 		m.traffic.SetRateLimitConfig(cfg)
 	}
 	return nil
-}
-
-// SIEMSink returns the process-wide asynchronous SIEM audit sink (may be nil in unit tests).
-func (m *Manager) SIEMSink() *audit.Sink {
-	if m == nil {
-		return nil
-	}
-	return m.siem
-}
-
-// SIEMConfig returns the active SIEM audit forwarding configuration.
-func (m *Manager) SIEMConfig() audit.SIEMConfig {
-	if m == nil || m.siem == nil {
-		return audit.SIEMConfig{}
-	}
-	return m.siem.Config()
-}
-
-// SetSIEMConfig validates, persists, and live-reloads the SIEM audit forwarding sink.
-func (m *Manager) SetSIEMConfig(cfg audit.SIEMConfig) error {
-	if err := audit.ValidateConfig(cfg); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.SetSetting(settingSIEMConfig, string(raw)); err != nil {
-		return err
-	}
-	if m.siem != nil {
-		m.siem.UpdateConfig(cfg)
-	}
-	return nil
-}
-
-// TestSIEM delivers one synthetic event synchronously through cfg (or the active config when nil).
-func (m *Manager) TestSIEM(ctx context.Context, cfg *audit.SIEMConfig) error {
-	if m == nil || m.siem == nil {
-		return errors.New("SIEM 审计转发器未初始化")
-	}
-	target := m.SIEMConfig()
-	if cfg != nil {
-		target = *cfg
-	}
-	return m.siem.Test(ctx, target)
 }
 
 func (m *Manager) enrichProxyAddr() string {
@@ -661,19 +588,6 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	m.llmRecOn = on
 	m.mu.Unlock()
 	return nil
-}
-
-// NoaCompactionEnabled reports whether the experimental noa context-compression
-// mechanism is on (默认关；settings.noa_compaction). Read per agent run via the
-// injected resolver, so a toggle takes effect on the next run without rebuild.
-func (m *Manager) NoaCompactionEnabled() bool {
-	return m.pg.GetBool(settingNoaCompaction, false)
-}
-
-// SetNoaCompaction persists the noa toggle. Effective on the next agent run —
-// the resolver reads it per run, so no rebuild is needed.
-func (m *Manager) SetNoaCompaction(on bool) error {
-	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；
@@ -983,9 +897,6 @@ func (m *Manager) Close() error {
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
-	if m.siem != nil {
-		m.siem.Close()
-	}
 	return m.pg.Close()
 }
 
@@ -1124,7 +1035,6 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 		return nil, err
 	}
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
-	t.Guard.SetAuditSink(m.siem)
 	m.syncTaskRateLimit(t)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
@@ -1325,7 +1235,6 @@ func (m *Manager) LoadExisting() []*Task {
 			continue
 		}
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
-		t.Guard.SetAuditSink(m.siem)
 		m.syncTaskRateLimit(t)
 		m.tasks[id] = t
 		loaded = append(loaded, t)

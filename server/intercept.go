@@ -22,12 +22,10 @@ import (
 // calls, so judge spend can be queried apart from the worker/planner/main lanes.
 const judgeWorkerLane = "judge"
 
-// chatGuard returns a guard wired with the manager's interceptor and SIEM sink,
+// chatGuard returns a guard wired with the manager's interceptor,
 // used for chat conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	g := guard.NewWithInterceptor(s.m.interceptor)
-	g.SetAuditSink(s.m.siem)
-	return g
+	return guard.NewWithInterceptor(s.m.interceptor)
 }
 
 // GuardPolicyProviderForTask returns a live server-owned policy resolver feeding

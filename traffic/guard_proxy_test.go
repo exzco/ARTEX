@@ -2,21 +2,16 @@ package traffic
 
 import (
 	"crypto/x509"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/Autumn-27/artex/audit"
 )
 
 func reserveFreeAddr(t *testing.T) string {
@@ -44,7 +39,7 @@ func waitForTCP(t *testing.T, addr string) {
 	t.Fatalf("proxy %s did not start listening in time", addr)
 }
 
-func startLiveTraffic(t *testing.T, cfg RateLimitConfig) (*Traffic, *audit.Sink, string) {
+func startLiveTraffic(t *testing.T, cfg RateLimitConfig) *Traffic {
 	t.Helper()
 	dir := t.TempDir()
 	addr := reserveFreeAddr(t)
@@ -54,27 +49,18 @@ func startLiveTraffic(t *testing.T, cfg RateLimitConfig) (*Traffic, *audit.Sink,
 	}
 	tr.SetRateLimitConfig(cfg)
 
-	jsonl := filepath.Join(dir, "audit.jsonl")
-	sink := audit.NewSink(audit.SIEMConfig{
-		Enabled:     true,
-		FileEnabled: true,
-		FilePath:    jsonl,
-	})
-	tr.SetAuditSink(sink)
-
 	go func() {
 		_ = tr.Start()
 	}()
 	waitForTCP(t, addr)
 	t.Cleanup(func() {
-		sink.Close()
 		_ = tr.Close()
 	})
-	return tr, sink, jsonl
+	return tr
 }
 
 func TestShimAttributionHTTPAndHTTPS(t *testing.T) {
-	tr, sink, jsonl := startLiveTraffic(t, RateLimitConfig{Enabled: false})
+	tr := startLiveTraffic(t, RateLimitConfig{Enabled: false})
 
 	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("http-ok:" + r.URL.Path))
@@ -153,16 +139,6 @@ func TestShimAttributionHTTPAndHTTPS(t *testing.T) {
 	if rows2[0].ConvID != 77 || rows2[0].AgentRole != "chat" || rows2[0].PolicyAction != "recorded" {
 		t.Fatalf("unexpected attribution row2: %+v", rows2[0])
 	}
-
-	sink.Close()
-	siemBytes, err := os.ReadFile(jsonl)
-	if err != nil {
-		t.Fatalf("read siem jsonl: %v", err)
-	}
-	siemText := string(siemBytes)
-	if !strings.Contains(siemText, `"task_id":"task-101"`) || !strings.Contains(siemText, `"task_id":"task-202"`) {
-		t.Fatalf("siem log missing task attribution: %s", siemText)
-	}
 }
 
 func TestRateLimitSmoothQueueAndPlatform429(t *testing.T) {
@@ -175,7 +151,7 @@ func TestRateLimitSmoothQueueAndPlatform429(t *testing.T) {
 
 	// Strict burst=1, QPS=2, very short queue timeout=80ms so concurrent burst
 	// reliably exercises both smooth pass and 429 overflow + audit logging.
-	tr, sink, jsonl := startLiveTraffic(t, RateLimitConfig{
+	tr := startLiveTraffic(t, RateLimitConfig{
 		Enabled:        true,
 		DefaultQPS:     2,
 		DefaultBurst:   1,
@@ -248,25 +224,5 @@ func TestRateLimitSmoothQueueAndPlatform429(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("expected 200 after override, got %d", resp.StatusCode)
-	}
-
-	sink.Close()
-	rawSIEM, err := os.ReadFile(jsonl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var foundRL bool
-	for _, line := range strings.Split(strings.TrimSpace(string(rawSIEM)), "\n") {
-		if line == "" {
-			continue
-		}
-		var ev audit.Event
-		if json.Unmarshal([]byte(line), &ev) == nil && ev.EventType == "traffic_rate_limited" {
-			foundRL = true
-			break
-		}
-	}
-	if !foundRL {
-		t.Fatalf("expected traffic_rate_limited SIEM event in %s", string(rawSIEM))
 	}
 }
